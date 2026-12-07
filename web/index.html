@@ -209,9 +209,12 @@
         var s = d.stats || {};
         var items = [
           ['可用节点', s.success != null ? s.success : 0],
+          ['实际发布', s.published != null ? s.published : '—'],
           ['国家/地区', s.countries != null ? s.countries : 0],
           ['住宅出口', s.residential_est != null ? s.residential_est : 0],
           ['机房出口', s.datacenter_est != null ? s.datacenter_est : 0],
+          ['未识别出口', s.unknown_est != null ? s.unknown_est : 0],
+          ['新增 443 候选', s.extra_443_candidates != null ? s.extra_443_candidates : '—'],
           ['已检测', s.checked != null ? s.checked : 0],
           ['失败', s.failed != null ? s.failed : 0],
           ['耗时', (d.duration_s != null ? d.duration_s : '?') + 's']
@@ -221,8 +224,7 @@
         }).join('');
         document.getElementById('meta').textContent =
           '最后更新：' + (d.generated_at || '未知') +
-          '｜数据源：' + (d.source || '未知') +
-          '｜Worker：' + (d.worker_host || '未知');
+          '｜数据源：' + (d.source || '未知');
         document.getElementById('sub-url').textContent =
           location.origin + location.pathname.replace(/[^/]*$/, '') + 'nodes.txt';
       }
@@ -259,6 +261,8 @@
             '<span class="pill">共 ' + esc(nodes.length) + ' 个</span>' +
             '<span class="pill res">住宅 ' + esc(g.residential || 0) + '</span>' +
             '<span class="pill dc">机房 ' + esc(g.datacenter || 0) + '</span>' +
+            '<span class="pill">未识别 ' + esc(g.unknown || 0) + '</span>' +
+            (g.published != null ? '<span class="pill">发布 ' + esc(g.published) + '</span>' : '') +
             '</div>';
           nodes.forEach(function (n) {
             var kind = n.residential === 'residential' ? '住宅'
@@ -270,6 +274,7 @@
               '<span class="host">' + esc(n.host) + ':' + esc(n.port) + '</span>' +
               '<span class="pill ' + (n.residential === 'residential' ? 'res' : (n.residential === 'datacenter' ? 'dc' : '')) + '">' + kind + '</span>' +
               '<span class="muted">' + latency + '</span>' +
+              (n.history_checks != null ? '<span class="muted">近期 ' + esc(n.history_successes) + '/' + esc(n.history_checks) + '</span>' : '') +
               (exitCountry ? '<span class="muted">出口 ' + exitCountry + '</span>' : '') +
               (org ? '<span class="muted grow">' + org + '</span>' : '<span class="grow"></span>') +
               '<button class="copy" data-link="' + esc('sstp://vpn:vpn@' + n.host + ':' + n.port) + '">复制</button>' +

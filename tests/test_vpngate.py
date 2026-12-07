@@ -3,34 +3,12 @@ import base64
 import pytest
 
 import vpngate
+from tests.helpers import make_config, run_check
 from vpngate import ConfigError, Node
 
 
 def b64(text: str) -> str:
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
-
-
-def make_config(**overrides):
-    values = dict(
-        vpngate_api="http://example.invalid/api",
-        vpngate_mirror="https://example.invalid/mirror.json",
-        worker_base="https://worker.example.com/check?sstp=vpn:vpn@",
-        concurrency=4,
-        check_timeout=5.0,
-        deadline_s=60.0,
-        http_timeout=5.0,
-        max_check_nodes=0,
-        public_dir="/tmp/public",
-        template_html="/tmp/index.html",
-        edge_hosts=("a.example.com:443", "b.example.com:443"),
-        optimal_api="",
-        nodes_url="https://owner.github.io/repo/nodes.txt",
-        min_success_ratio=0.0,
-        max_residential_per_country=20,
-        max_datacenter_per_country=10,
-    )
-    values.update(overrides)
-    return vpngate.Config(**values)
 
 
 # ---------------------------------------------------------------------------
@@ -201,7 +179,7 @@ def test_dedupe_and_prioritize():
 
 
 def test_classify_prefers_worker_flag():
-    assert vpngate.classify_network("GOOGLE LLC", False) == "residential"
+    assert vpngate.classify_network("GOOGLE LLC", False) == "datacenter"
     assert vpngate.classify_network("NTT EAST", True) == "datacenter"
     assert vpngate.classify_network("", None) == "unknown"
 
@@ -277,7 +255,6 @@ def test_build_outputs_stats_and_country_grouping():
         raw_count=10,
         sstp_count=8,
         source="vpngate.net/api/iphone",
-        worker_host="worker.example.com",
         duration_s=12.34,
         timed_out=0,
     )
@@ -292,6 +269,8 @@ def test_build_outputs_stats_and_country_grouping():
     assert group["datacenter"] == 1
     assert group["nodes"][0]["host"] == "a.opengw.net"
     assert "available" not in data
+    assert "worker_host" not in data
+    assert data["stats"]["fail_reasons"] == {"未知": 1}
 
 
 def test_atomic_write_text(tmp_path):
@@ -299,3 +278,135 @@ def test_atomic_write_text(tmp_path):
     vpngate.atomic_write_text(str(target), "line1\nline2\n")
     assert target.read_text(encoding="utf-8") == "line1\nline2\n"
     assert list(target.parent.glob("*.tmp-*")) == []
+
+
+# ---------------------------------------------------------------------------
+# 回归：入口池、占位符、严格布尔、截止时间、配额、分组
+# ---------------------------------------------------------------------------
+def test_default_edge_hosts_are_all_valid_and_not_concatenated():
+    assert "www.speedtest.net:443" in vpngate.DEFAULT_EDGE_HOSTS
+    assert "saas.sin.fan:443" in vpngate.DEFAULT_EDGE_HOSTS
+    for host in vpngate.DEFAULT_EDGE_HOSTS:
+        assert vpngate.normalize_endpoint(host) == host
+
+
+@pytest.mark.parametrize("raw", ["www.speedtest.net:443saas.sin.fan:443", "[bad:::]:443", "a:b:c"])
+def test_normalize_endpoint_rejects_garbage_ipv6(raw):
+    assert vpngate.normalize_endpoint(raw) is None
+
+
+def test_placeholder_check_uses_hostname_not_substring():
+    assert vpngate.normalize_worker_base("myexample.com").startswith("https://myexample.com/")
+    with pytest.raises(ConfigError):
+        vpngate.normalize_worker_base("check.example.com")
+    with pytest.raises(ConfigError):
+        vpngate.normalize_worker_base("example.com")
+
+
+def test_normalize_worker_strips_duplicated_scheme():
+    assert (
+        vpngate.normalize_worker_base("https://https://abc.workers.dev")
+        == "https://abc.workers.dev/check?sstp=vpn:vpn@"
+    )
+
+
+@pytest.mark.parametrize("value", ["false", "False", "0", 0, None, "", []])
+def test_check_one_does_not_treat_falsey_strings_as_success(value):
+    assert run_check({"success": value})["success"] is False
+
+
+def test_check_one_accepts_true_and_numeric_asn():
+    result = run_check({"success": True, "exit": {"ip": "1.2.3.4", "country_code": "JP", "asn": 2516,
+                                                 "is_datacenter": False}})
+    assert result["success"] is True
+    assert result["exit"]["asn"] == 2516
+    assert result["residential"] == "unknown"
+
+
+def test_check_one_marks_bad_payload_and_http_errors_as_worker_error():
+    assert run_check(["not", "a", "dict"])["worker_error"] is True
+    assert run_check({}, status_code=503)["error"] == "HTTP 503"
+    assert run_check({}, error=RuntimeError("boom"))["worker_error"] is True
+
+
+def test_summarize_failures_hides_exception_details():
+    results = [
+        {"success": False, "error": "ConnectionError: host='secret.workers.dev'"},
+        {"success": False, "error": "ConnectionError: host='secret.workers.dev'"},
+        {"success": False, "error": "HTTP 503"},
+        {"success": True, "error": None},
+    ]
+    summary = vpngate.summarize_failures(results)
+    assert summary == {"ConnectionError": 2, "HTTP 503": 1}
+    assert "secret" not in str(summary)
+
+
+def test_check_all_returns_at_deadline_instead_of_waiting(monkeypatch):
+    import time
+
+    def slow_check(node, session, worker_base, timeout):
+        time.sleep(1.5)
+        return vpngate.new_result(node)
+
+    monkeypatch.setattr(vpngate, "check_one", slow_check)
+    nodes = [Node(f"n{i}.opengw.net", 443, "1.1.1.1", "Japan", "JP") for i in range(4)]
+    cfg = make_config(concurrency=2, deadline_s=0.3)
+
+    started = time.monotonic()
+    results, timed_out = vpngate.check_all(nodes, object(), cfg)
+
+    assert time.monotonic() - started < 1.0
+    assert len(results) == 4
+    assert timed_out == 4
+    assert all(r["error"] == "整体检测超时，未完成" for r in results)
+
+
+def test_quota_zero_means_unlimited():
+    cfg = make_config(max_residential_per_country=0, max_datacenter_per_country=0)
+    lines = vpngate.build_nodes_text(sample_data(), ["a.example.com:443"], cfg).strip().splitlines()
+    assert len(lines) == 3
+
+
+def test_unknown_nodes_have_an_independent_quota():
+    data = {"countries": {"JP": {"code": "JP", "name": "日本", "count": 3, "nodes": [
+        {"host": f"h{i}.opengw.net", "port": 443, "residential": "unknown", "latency_ms": i} for i in range(3)
+    ]}}}
+    cfg = make_config(max_residential_per_country=20, max_datacenter_per_country=2)
+    assert len(vpngate.select_for_publish(data, cfg)) == 3
+    limited = make_config(max_unknown_per_country=2)
+    assert len(vpngate.select_for_publish(data, limited)) == 2
+
+
+def exit_result(host, registered, exit_code):
+    return {"host": host, "port": 443, "success": True, "country": "Japan", "country_code": registered,
+            "exit": {"country_code": exit_code, "country": "United States"}, "residential": "residential",
+            "latency_ms": 10, "worker_error": False}
+
+
+def test_group_by_exit_uses_measured_country_and_counts_mismatch():
+    results = [exit_result("a.opengw.net", "JP", "US"), exit_result("b.opengw.net", "JP", "JP")]
+    kwargs = dict(results=results, raw_count=2, sstp_count=2, source="x", duration_s=1.0, timed_out=0)
+
+    registered = vpngate.build_outputs(**kwargs)
+    assert list(registered["countries"]) == ["JP"]
+    assert registered["stats"]["country_mismatch"] == 1
+
+    by_exit = vpngate.build_outputs(**kwargs, group_by="exit")
+    assert sorted(by_exit["countries"]) == ["JP", "US"]
+    assert by_exit["countries"]["US"]["nodes"][0]["host"] == "a.opengw.net"
+
+
+def test_invalid_group_by_is_rejected(monkeypatch):
+    monkeypatch.setenv("CHECK_WORKER", "https://abc.workers.dev/check?sstp=vpn:vpn@")
+    monkeypatch.setenv("GROUP_BY", "bogus")
+    with pytest.raises(ConfigError):
+        vpngate.Config.load()
+
+
+def test_mirror_age_hours():
+    import time
+
+    assert vpngate.mirror_age_hours([{"servers": []}]) is None
+    one_day_ago_ms = (time.time() - 24 * 3600) * 1000
+    age = vpngate.mirror_age_hours([{"servers": []}, one_day_ago_ms])
+    assert age is not None and 23.9 < age < 24.1

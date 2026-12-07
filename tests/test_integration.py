@@ -50,12 +50,14 @@ CHECK_OK = {
 CHECK_FAIL = {"success": False, "error": "sstp handshake timeout"}
 
 
-def build_handler(csv_body: str, payload: dict) -> type[BaseHTTPRequestHandler]:
+def build_handler(csv_body: str, payload: dict, mirror_body: str = "[]") -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 - http.server 接口
             path = urlsplit(self.path).path
             if path == "/api":
                 body, ctype = csv_body.encode("utf-8"), "text/plain; charset=utf-8"
+            elif path == "/mirror":
+                body, ctype = mirror_body.encode("utf-8"), "application/json"
             elif path == "/check":
                 body, ctype = json.dumps(payload).encode("utf-8"), "application/json"
             else:
@@ -78,8 +80,8 @@ def build_handler(csv_body: str, payload: dict) -> type[BaseHTTPRequestHandler]:
 def server():
     servers: list[HTTPServer] = []
 
-    def start(csv_body: str, payload: dict) -> str:
-        httpd = HTTPServer(("127.0.0.1", 0), build_handler(csv_body, payload))
+    def start(csv_body: str, payload: dict, mirror_body: str = "[]") -> str:
+        httpd = HTTPServer(("127.0.0.1", 0), build_handler(csv_body, payload, mirror_body))
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         servers.append(httpd)
         return f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -92,8 +94,10 @@ def server():
 
 def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("VPNGATE_API", f"{base}/api")
+    monkeypatch.setenv("VPNGATE_MIRROR", f"{base}/mirror")
     monkeypatch.setenv("CHECK_WORKER", f"{base}/check?sstp=vpn:vpn@")
     monkeypatch.setenv("PUBLIC_DIR", str(public_dir))
+    monkeypatch.setenv("HISTORY_FILE", str(public_dir.parent / ".gate-history.json"))
     monkeypatch.setenv("OPTIMAL_API", "")
     monkeypatch.setenv("EDGE_HOSTS", "edge.example.com:443")
     monkeypatch.setenv("CHECK_CONCURRENCY", "2")
@@ -103,7 +107,9 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     for key, value in extra.items():
         monkeypatch.setenv(key, value)
-    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO"):
+    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "GROUP_BY",
+                "MAX_RESIDENTIAL_PER_COUNTRY", "MAX_DATACENTER_PER_COUNTRY",
+                "MAX_UNKNOWN_PER_COUNTRY", "EDGE_PRIORITY", "PROBE_443"):
         if key not in extra:
             monkeypatch.delenv(key, raising=False)
 
@@ -119,9 +125,12 @@ def test_main_generates_all_artifacts(server, monkeypatch, tmp_path):
     assert data["stats"]["raw_nodes"] == 2
     assert data["stats"]["sstp_nodes"] == 1
     assert data["stats"]["success"] == 1
+    assert data["stats"]["published"] == 1
     assert data["countries"]["JP"]["count"] == 1
+    assert data["countries"]["JP"]["published"] == 1
     assert data["countries"]["JP"]["nodes"][0]["residential"] == "residential"
-    assert data["worker_host"].startswith("127.0.0.1")
+    assert "worker_host" not in data  # 公开产物里不应出现检测 Worker 的域名
+    assert "127.0.0.1" not in json.dumps(data)
 
     nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
     assert nodes_text.strip() == (
@@ -161,3 +170,91 @@ def test_derive_nodes_url_uses_github_repository(monkeypatch):
     monkeypatch.setenv("GITHUB_REPOSITORY", "someone/gate")
     monkeypatch.delenv("NODES_URL", raising=False)
     assert vpngate.derive_nodes_url() == "https://someone.github.io/gate/nodes.txt"
+
+
+def test_main_falls_back_to_mirror_when_primary_has_no_tcp_candidates(server, monkeypatch, tmp_path):
+    udp_only = make_csv().replace(b64("proto tcp\nremote 203.0.113.9 443\n"), b64("proto udp\nremote 203.0.113.9 1194\n"))
+    mirror = json.dumps(
+        [
+            {
+                "servers": [
+                    {
+                        "hostname": "public-vpn-7",
+                        "ip": "203.0.113.7",
+                        "countrylong": "Japan",
+                        "countryshort": "JP",
+                        "ping": "20",
+                        "score": "500",
+                        "openvpn_configdata_base64": b64("proto tcp\nremote 203.0.113.7 443\n"),
+                    }
+                ]
+            }
+        ]
+    )
+    base = server(udp_only, CHECK_OK, mirror)
+    prepare_env(monkeypatch, base, tmp_path / "public")
+
+    vpngate.main()
+
+    data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
+    assert data["source"] == "github-mirror"
+    assert data["stats"]["success"] == 1
+    nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
+    assert "public-vpn-7.opengw.net:443" in nodes_text
+
+
+def test_main_refuses_empty_subscription_and_keeps_previous_files(server, monkeypatch, tmp_path):
+    base = server(make_csv(), CHECK_OK)
+    public_dir = tmp_path / "public"
+    prepare_env(monkeypatch, base, public_dir)
+    public_dir.mkdir()
+    (public_dir / "nodes.txt").write_text("old\n", encoding="utf-8")
+    monkeypatch.setattr(vpngate, "build_nodes_text", lambda *args, **kwargs: "")
+
+    with pytest.raises(SystemExit) as excinfo:
+        vpngate.main()
+
+    assert excinfo.value.code == 2
+    assert (public_dir / "nodes.txt").read_text(encoding="utf-8") == "old\n"
+    assert not (public_dir / "data.json").exists()
+
+
+def test_main_accepts_secret_with_https_prefix(server, monkeypatch, tmp_path):
+    base = server(make_csv(), CHECK_OK)
+    prepare_env(monkeypatch, base, tmp_path / "public")
+    monkeypatch.delenv("CHECK_WORKER", raising=False)
+    monkeypatch.setenv("DOMAIN", base)  # 带协议前缀的 host
+
+    vpngate.main()
+
+    assert (tmp_path / "public" / "nodes.txt").exists()
+
+
+def test_443_candidates_and_history_across_runs(server, monkeypatch, tmp_path):
+    csv_body = make_csv().replace(
+        b64("proto tcp\nremote 203.0.113.9 443\n"),
+        b64("proto tcp\nremote 203.0.113.9 8443\n"),
+    )
+    base = server(csv_body, CHECK_OK)
+    public_dir = tmp_path / "public"
+    prepare_env(monkeypatch, base, public_dir)
+    for check_count in (1, 2):
+        vpngate.main()
+        data = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
+        assert data["stats"]["extra_443_candidates"] == 1
+        assert data["stats"]["unique_candidates"] == 2
+        assert data["stats"]["published"] == 2
+        nodes = data["countries"]["JP"]["nodes"]
+        assert {node["port"] for node in nodes} == {443, 8443}
+        assert all(node["history_checks"] == check_count for node in nodes)
+        assert all(node["history_successes"] == check_count for node in nodes)
+    assert (tmp_path / ".gate-history.json").exists()
+    assert not (public_dir / ".gate-history.json").exists()
+
+    monkeypatch.setenv("PROBE_443", "false")
+    vpngate.main()
+    data = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
+    assert data["stats"]["extra_443_candidates"] == 0
+    assert data["stats"]["published"] == 1
+    assert data["countries"]["JP"]["nodes"][0]["port"] == 8443
+    assert data["countries"]["JP"]["nodes"][0]["history_checks"] == 3
