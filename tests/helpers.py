@@ -39,7 +39,8 @@ class FakeSession:
         self._response = response
         self._error = error
 
-    def get(self, url, timeout=None):
+    def get(self, url, timeout=None, *, allow_redirects=False):
+        assert not allow_redirects
         if self._error:
             raise self._error
         return self._response

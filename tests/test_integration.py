@@ -258,3 +258,61 @@ def test_443_candidates_and_history_across_runs(server, monkeypatch, tmp_path):
     assert data["stats"]["published"] == 1
     assert data["countries"]["JP"]["nodes"][0]["port"] == 8443
     assert data["countries"]["JP"]["nodes"][0]["history_checks"] == 3
+
+
+def test_preview_is_offline_and_does_not_publish(monkeypatch, tmp_path, capsys):
+    prepare_env(monkeypatch, "https://private.invalid", tmp_path / "public", MAX_CHECK_NODES="100")
+    monkeypatch.setattr(vpngate, "make_session", lambda **kw: pytest.fail("preview started networking"))
+    vpngate.main(check_config=True)
+    output = capsys.readouterr().out
+    assert "100 次" in output
+    assert "private.invalid" not in output
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("path", ["/admin", "/sub?token=private", "/nodes.txt"])
+def test_preview_rejects_wrong_service_url(monkeypatch, tmp_path, path, capsys):
+    prepare_env(monkeypatch, "https://private.invalid", tmp_path / "public")
+    monkeypatch.setenv("CHECK_WORKER", "https://private.invalid" + path)
+    with pytest.raises(SystemExit):
+        vpngate.main(check_config=True)
+    output = capsys.readouterr()
+    assert "private" not in output.out + output.err
+
+
+@pytest.mark.parametrize("status", [302, 429, 503])
+def test_one_candidate_one_http_attempt(monkeypatch, tmp_path, status):
+    handler = build_handler(make_csv(), CHECK_OK)
+
+    class CountingHandler(handler):
+        checks = 0
+
+        def do_GET(self):
+            if urlsplit(self.path).path != "/check":
+                return super().do_GET()
+            type(self).checks += 1
+            self.send_response(status)
+            self.send_header("Location", "/check")
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), CountingHandler) as httpd:
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            prepare_env(monkeypatch, f"http://127.0.0.1:{httpd.server_port}", tmp_path / "public", MAX_CHECK_NODES="1")
+            with pytest.raises(SystemExit):
+                vpngate.main()
+            assert CountingHandler.checks == 1
+            assert not (tmp_path / "public").exists()
+        finally:
+            httpd.shutdown()
+
+
+def test_html_fallback_explains_checker_mismatch(server):
+    base = server(make_csv(), CHECK_OK)
+    with vpngate.make_session(retries=0) as session:
+        # /api returns a non-JSON document, as can a wrong service or fallback page.
+        node = vpngate.Node("demo.invalid", 443, "", "", "")
+        result = vpngate.check_one(node, session, base + "/api?sstp=", 2)
+    assert result["worker_error"]
+    assert "非 JSON" in result["error"]
+    assert base not in result["error"]

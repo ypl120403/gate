@@ -43,6 +43,15 @@ GitHub Actions (手动或 cron)
    - 仪表盘：`https://<你的用户名>.github.io/<仓库名>/`
 5. 把订阅地址填入 edgetunnel 后台的「自定义优选 IP / 订阅」中。
 
+## v1.1.0 首次核对配置与控制检测次数
+
+教程中的工作流在本仓库对应 `.github/workflows/check.yml`。GitHub Actions 运行 Python，检测服务接收请求，GitHub Pages 发布 `nodes.txt`。edgetunnel 后台使用这个文件地址，客户端使用 edgetunnel 生成的订阅。仓库会从仓库名推导默认 Pages 地址。
+
+- 在仓库 Actions Secret `DOMAIN` 中填检测 Worker 的主机名，或教程中的完整 `https://<检测主机>/check?sstp=vpn:vpn@`。管理页、订阅页和 `nodes.txt` 都有各自用途。
+- 首次可勾选 **Run workflow → 仅校验配置**。日志会显示配置格式、模板检查结果和单轮上限。此模式使用仓库 Secret，只做本地校验，不验证远端服务，产生 0 次检测请求，跳过部署。普通手动运行和定时运行继续执行检测。
+- 可以在仓库 **Settings → Secrets and variables → Actions → Variables** 新增 `MAX_CHECK_NODES`。例如填 `100`，包含补测的 443 端口在内，每轮最多向检测 Worker 发起 100 个 HTTP 请求。按每小时一次、每天 24 轮计算，定时检测最多 2,400 个请求；手动运行和其他服务另计。默认 `0` 表示全部候选。
+- 手动运行时可单独填写本轮上限。检测请求不自动重试或跟随重定向，临时故障会记录为本轮失败。数据源抓取仍保留重试。
+
 ## 自动更新
 
 工作流默认每小时的第 17 分钟（UTC）自动检测一次，也可以在 Actions 手动触发。

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import csv
 import io
@@ -227,6 +228,8 @@ def normalize_worker_base(raw: str) -> str:
         raise ConfigError("检测 Worker 地址的协议、主机或端口无效")
 
     path = parts.path.rstrip("/")
+    if path.lower().split("/")[-1] in {"admin", "sub", "nodes.txt"}:
+        raise ConfigError("DOMAIN 应填写检测服务地址；当前路径属于管理、订阅或节点列表。")
     if not path.endswith("/check"):
         path = path + "/check"
 
@@ -767,13 +770,18 @@ def check_one(
     result = new_result(node)
     url = worker_base + quote(f"{node.host}:{node.port}", safe="")
     try:
-        response = session.get(url, timeout=timeout)
+        response = session.get(url, timeout=timeout, allow_redirects=False)
         if response.status_code != 200:
             result["error"] = f"HTTP {response.status_code}"
             result["worker_error"] = True
             return result
 
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError:
+            result["error"] = "检测地址返回非 JSON，请核对 DOMAIN 是否指向检测 Worker 的 /check"
+            result["worker_error"] = True
+            return result
         if not isinstance(payload, dict):
             result["error"] = "Worker 返回格式异常"
             result["worker_error"] = True
@@ -1179,16 +1187,23 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
-def main() -> None:
+def main(*, check_config: bool = False) -> None:
     started = time.time()
     try:
         cfg = Config.load()
     except ConfigError as exc:
         die("配置", str(exc))
 
-    # 抓取数据源允许多重试；检测请求只重试一次连接/网关类错误，避免单节点耗时被放大数倍
+    if check_config:
+        if not Path(cfg.template_html).is_file():
+            die("配置", "缺少仪表盘模板 web/index.html")
+        limit = f"{cfg.max_check_nodes} 次" if cfg.max_check_nodes else "全部候选（未设上限）"
+        log("配置自检", f"检测地址格式通过；实际运行时每轮最多送检：{limit}。")
+        log("配置自检", "本次检测请求 0 次。服务连通性和 Secret 指向的实际服务需在线确认。")
+        return
+
     fetch_session = make_session(pool_size=4)
-    check_session = make_session(pool_size=cfg.concurrency, retries=1, read_retries=0, respect_retry_after=False)
+    check_session = make_session(pool_size=cfg.concurrency, retries=0)
     log("CONFIG", f"并发 {cfg.concurrency}, 单节点超时 {cfg.check_timeout}s, 整体截止 {cfg.deadline_s}s, 分组方式 {cfg.group_by}")
 
     rows, sstp_nodes, source = collect_sstp_nodes(cfg, fetch_session)
@@ -1298,7 +1313,9 @@ def main() -> None:
 
 if __name__ == "__main__":
     try:
-        main()
+        parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+        parser.add_argument("--check-config", action="store_true", help="离线校验配置并显示单轮检测上限")
+        main(check_config=parser.parse_args().check_config)
     except SystemExit:
         raise
     except KeyboardInterrupt:
