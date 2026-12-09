@@ -109,7 +109,8 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
         monkeypatch.setenv(key, value)
     for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "GROUP_BY",
                 "MAX_RESIDENTIAL_PER_COUNTRY", "MAX_DATACENTER_PER_COUNTRY",
-                "MAX_UNKNOWN_PER_COUNTRY", "EDGE_PRIORITY", "PROBE_443"):
+                "MAX_UNKNOWN_PER_COUNTRY", "EDGE_PRIORITY", "PROBE_443",
+                "CHECK_REQUEST_BUDGET", "MAX_WORKER_ERROR_RATIO"):
         if key not in extra:
             monkeypatch.delenv(key, raising=False)
 

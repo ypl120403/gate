@@ -43,14 +43,18 @@ GitHub Actions (手动或 cron)
    - 仪表盘：`https://<你的用户名>.github.io/<仓库名>/`
 5. 把订阅地址填入 edgetunnel 后台的「自定义优选 IP / 订阅」中。
 
-## v1.1.0 首次核对配置与控制检测次数
+## v1.2.0 运行可靠性与请求保护
 
 教程中的工作流在本仓库对应 `.github/workflows/check.yml`。GitHub Actions 运行 Python，检测服务接收请求，GitHub Pages 发布 `nodes.txt`。edgetunnel 后台使用这个文件地址，客户端使用 edgetunnel 生成的订阅。仓库会从仓库名推导默认 Pages 地址。
 
 - 在仓库 Actions Secret `DOMAIN` 中填检测 Worker 的主机名，或教程中的完整 `https://<检测主机>/check?sstp=vpn:vpn@`。管理页、订阅页和 `nodes.txt` 都有各自用途。
 - 首次可勾选 **Run workflow → 仅校验配置**。日志会显示配置格式、模板检查结果和单轮上限。此模式使用仓库 Secret，只做本地校验，不验证远端服务，产生 0 次检测请求，跳过部署。普通手动运行和定时运行继续执行检测。
-- 可以在仓库 **Settings → Secrets and variables → Actions → Variables** 新增 `MAX_CHECK_NODES`。例如填 `100`，包含补测的 443 端口在内，每轮最多向检测 Worker 发起 100 个 HTTP 请求。按每小时一次、每天 24 轮计算，定时检测最多 2,400 个请求；手动运行和其他服务另计。默认 `0` 表示全部候选。
-- 手动运行时可单独填写本轮上限。检测请求不自动重试或跟随重定向，临时故障会记录为本轮失败。数据源抓取仍保留重试。
+- 在仓库 **Settings → Secrets and variables → Actions → Variables** 设置 `CHECK_REQUEST_BUDGET`（默认 200，正整数）。包含追加的候选端口在内，单轮检测请求最多 200 次。每小时一次时，24 个计划轮次最多 4,800 次；手动运行、其他 Worker、Pages Functions、GitHub 重跑等另外计入。此预算并不是 Cloudflare 账户级日额度。
+- `MAX_CHECK_NODES` 或手动输入可以进一步降低本轮候选数量，不能覆盖请求预算；`0` 表示使用请求预算。默认并发 16，最多 32，检测请求不会自动重试或跟随重定向。
+- 遇到 HTTP 429、401/403、重定向或检测接口格式异常时停止提交后续批次。当前并发批次已提交的任务可能继续完成。发生上述情况、整轮超时、没有成功结果、或服务异常比例超过 `MAX_WORKER_ERROR_RATIO`（默认 0.5）时拒绝本轮发布，GitHub Actions 摘要仍会显示失败类别、已提交和未提交数量。
+- 若镜像明确提供的时间戳显示数据超过 48 小时，停止使用该镜像，避免检测大量过期候选；没有时间戳时无法确认镜像时效。
+- 仪表盘展示最近一次成功发布的数据生成时间、距今时长、检测时间及 Worker 响应耗时。超过两小时显示时效提醒；每次刷新仍只读取 Pages 静态数据。完整线路延迟以客户端为准，住宅与机房分类是估计结果。
+- 普通失败的请求只记录固定类别，避免将 Worker 域名、令牌或远端原始错误文本发布到公开统计。
 
 ## 自动更新
 
@@ -72,10 +76,12 @@ GitHub 调度可能延迟，且长期不活跃的公开仓库可能自动停用�
 | :--- | :--- | :--- |
 | `CHECK_WORKER` | 无（必需） | 检测地址前缀，必须以 `sstp=vpn:vpn@` 结尾。工作流由 Secret `DOMAIN` 拼出（误填 `https://` 前缀也会被自动纠正） |
 | `DOMAIN` | 无 | Secret 形式，Worker 的 host 或完整检测地址 |
-| `CHECK_CONCURRENCY` | `32` | 并发检测数，建议 16–32 |
+| `CHECK_CONCURRENCY` | `16` | 并发检测数，范围 1–32 |
 | `CHECK_TIMEOUT` | `25` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
 | `CHECK_DEADLINE` | `1200` | 整轮检测的总截止时间（秒），到达截止时停止收集结果并取消排队请求，已发出的请求仍会自行结束 |
-| `MAX_CHECK_NODES` | `0` | 最多检测多少个端点（含追加的 443 候选），`0` 表示全部；按 Ping 从低到高取 |
+| `CHECK_REQUEST_BUDGET` | `200` | 单轮检测请求上限，正整数 |
+| `MAX_CHECK_NODES` | `0` | 进一步限制候选数量，`0` 使用请求预算 |
+| `MAX_WORKER_ERROR_RATIO` | `0.5` | 检测服务异常比例超过该值时停止发布，范围 0–1 |
 | `MIN_SUCCESS_RATIO` | `0` | 成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
 | `MAX_RESIDENTIAL_PER_COUNTRY` | `20` | 每个国家/地区写入 nodes.txt 的住宅节点上限，`0` 表示不限制 |
 | `MAX_DATACENTER_PER_COUNTRY` | `10` | 每个国家/地区写入 nodes.txt 的机房节点上限，`0` 表示不限制 |
@@ -114,7 +120,7 @@ GitHub 调度可能延迟，且长期不活跃的公开仓库可能自动停用�
 
 > 出于隐私，`data.json` 不再包含检测 Worker 的域名。
 
-下面只截取 1 个国家/1 个节点做示例，真实文件包含成功节点和失败原因统计。
+下面只截取 1 个国家/1 个节点做示例，真实文件包含成功节点和失败原因统计。`checked` 保留兼容字段，表示计划检测数量（含未送检任务）；`submitted` 是已提交任务数，也是本轮请求数上界，`not_submitted` 是未提交数量，`request_budget` 为本轮有效上限。
 
 ```json
 {
@@ -125,6 +131,7 @@ GitHub 调度可能延迟，且长期不活跃的公开仓库可能自动停用�
   "duration_s": 68.2,
   "stats": {
     "raw_nodes": 95, "sstp_nodes": 87, "extra_443_candidates": 12, "unique_candidates": 99, "checked": 99,
+    "submitted": 99, "not_submitted": 0, "request_budget": 200,
     "success": 31, "failed": 68, "published": 29, "worker_errors": 0,
     "timed_out": 0, "country_mismatch": 0, "fail_reasons": {"sstp handshake timeout": 40}, "countries": 12,
     "residential_est": 18, "datacenter_est": 13, "unknown_est": 0

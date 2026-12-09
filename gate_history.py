@@ -49,7 +49,11 @@ def record_history(history: History, results: list[dict[str, Any]], now: float |
     updated = _valid_history(history, now)
     recorded: set[str] = set()
     for result in results:
-        if result.get("worker_error") or result.get("error") == "整体检测超时，未完成":
+        if (
+            result.get("worker_error")
+            or result.get("request_submitted") is False
+            or result.get("error") == "整体检测超时，未完成"
+        ):
             continue
         success = result.get("success")
         if type(success) is not bool:

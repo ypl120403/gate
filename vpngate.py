@@ -52,6 +52,27 @@ for _stream in (sys.stdout, sys.stderr):
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SCHEMA_VERSION = 1
+DEFAULT_REQUEST_BUDGET = 200
+MAX_CONCURRENCY = 32
+STOP_FAILURE_CODES = frozenset({"rate_limit", "access_denied", "redirect", "invalid_response"})
+FAILURE_LABELS = {
+    "rate_limit": "HTTP 429 限流",
+    "access_denied": "HTTP 401/403 访问受限",
+    "redirect": "HTTP 重定向",
+    "invalid_response": "检测接口响应格式异常",
+    "timeout": "检测请求超时",
+    "tls": "TLS 握手或证书错误",
+    "connection": "连接失败",
+    "http_error": "其他 HTTP 错误",
+    "worker_error": "检测服务异常",
+    "check_failed": "检测未成功",
+    "reported_timeout": "检测服务报告超时",
+    "reported_handshake": "检测服务报告握手失败",
+    "deadline": "整轮超时",
+    "aborted": "保护性停止，未送检",
+    "submission": "任务提交失败",
+    "unknown": "未知",
+}
 
 # VPN Gate 没有 HTTPS 接口，官方 API 只提供 HTTP。
 DEFAULT_VPNGATE_API = "http://www.vpngate.net/api/iphone/"
@@ -171,8 +192,8 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
         raise ConfigError(f"{name} 需要是数字，当前值：{raw!r}") from None
     if not math.isfinite(value) or value < minimum:
         raise ConfigError(f"{name} 必须是大于等于 {minimum} 的有限数值")
-    if name == "MIN_SUCCESS_RATIO" and value > 1:
-        raise ConfigError("MIN_SUCCESS_RATIO 必须在 0 到 1 之间")
+    if name in {"MIN_SUCCESS_RATIO", "MAX_WORKER_ERROR_RATIO"} and value > 1:
+        raise ConfigError(f"{name} 必须在 0 到 1 之间")
     return value
 
 
@@ -363,6 +384,13 @@ class Config:
     edge_priority: str = "static"
     probe_443: bool = True
     history_file: str = ""
+    request_budget: int = DEFAULT_REQUEST_BUDGET
+    max_worker_error_ratio: float = 0.5
+
+    @property
+    def effective_request_limit(self) -> int:
+        """Apply the absolute per-run request budget even if MAX_CHECK_NODES is zero."""
+        return min(self.max_check_nodes or self.request_budget, self.request_budget)
 
     @classmethod
     def load(cls) -> "Config":
@@ -396,11 +424,15 @@ class Config:
         if history_file and Path(history_file).resolve().is_relative_to(Path(public_dir).resolve()):
             raise ConfigError("HISTORY_FILE 必须位于公开产物目录之外")
 
+        concurrency = _env_int("CHECK_CONCURRENCY", 16, minimum=1)
+        if concurrency > MAX_CONCURRENCY:
+            raise ConfigError(f"CHECK_CONCURRENCY 不能大于 {MAX_CONCURRENCY}")
+
         return cls(
             vpngate_api=os.environ.get("VPNGATE_API", DEFAULT_VPNGATE_API),
             vpngate_mirror=os.environ.get("VPNGATE_MIRROR", DEFAULT_VPNGATE_MIRROR),
             worker_base=worker_base,
-            concurrency=_env_int("CHECK_CONCURRENCY", 32, minimum=1),
+            concurrency=concurrency,
             check_timeout=_env_float("CHECK_TIMEOUT", 25.0, minimum=1.0),
             deadline_s=_env_float("CHECK_DEADLINE", 1200.0, minimum=30.0),
             http_timeout=_env_float("HTTP_TIMEOUT", 60.0, minimum=5.0),
@@ -418,6 +450,8 @@ class Config:
             edge_priority=edge_priority,
             probe_443=raw_probe in ("true", "1"),
             history_file=history_file,
+            request_budget=_env_int("CHECK_REQUEST_BUDGET", DEFAULT_REQUEST_BUDGET, minimum=1),
+            max_worker_error_ratio=_env_float("MAX_WORKER_ERROR_RATIO", 0.5),
         )
 
 
@@ -478,7 +512,7 @@ def fetch_mirror_rows(cfg: Config, session: requests.Session) -> list[dict[str, 
     data = resp.json()
     age = mirror_age_hours(data)
     if age is not None and age > 48:
-        log("VPN GATE", f"[警告] 镜像数据已有 {age:.0f} 小时没有更新，节点可能大面积失效")
+        raise ConfigError(f"镜像数据已有 {age:.0f} 小时没有更新，拒绝消耗检测请求")
     return parse_mirror_json(data)
 
 
@@ -491,8 +525,11 @@ def collect_sstp_nodes(cfg: Config, session: requests.Session) -> tuple[list[dic
     for source, label, fetch in sources:
         try:
             rows = fetch(cfg, session)
-        except Exception as exc:  # noqa: BLE001 - 需要降级到下一个数据源
+        except ConfigError as exc:
             log("VPN GATE", f"{label}获取失败: {exc}")
+            continue
+        except Exception as exc:  # noqa: BLE001 - 需要降级到下一个数据源
+            log("VPN GATE", f"{label}获取失败: {type(exc).__name__}")
             continue
         nodes = to_sstp_nodes(rows)
         log("VPN GATE", f"{label}: 原始节点 {len(rows)}, SSTP(TCP) 候选 {len(nodes)}")
@@ -729,7 +766,10 @@ def classify_network(org: str | None, is_datacenter: bool | None) -> str:
 # ---------------------------------------------------------------------------
 # 检测
 # ---------------------------------------------------------------------------
-def new_result(node: Node, error: str | None = None, worker_error: bool = False) -> dict[str, Any]:
+def new_result(
+    node: Node, error: str | None = None, worker_error: bool = False,
+    *, failure_code: str | None = None,
+) -> dict[str, Any]:
     """生成一条「默认失败」的检测结果，后续按 Worker 返回再改写。"""
     result: dict[str, Any] = node.to_dict()
     result.update(
@@ -743,6 +783,8 @@ def new_result(node: Node, error: str | None = None, worker_error: bool = False)
             "latency_ms": None,
             "colo": None,
             "error": error,
+            "failure_code": failure_code,
+            "request_submitted": False,
             "worker_error": worker_error,
             "residential": "unknown",
         }
@@ -768,11 +810,21 @@ def check_one(
     timeout: float,
 ) -> dict[str, Any]:
     result = new_result(node)
+    result["request_submitted"] = True
     url = worker_base + quote(f"{node.host}:{node.port}", safe="")
     try:
         response = session.get(url, timeout=timeout, allow_redirects=False)
         if response.status_code != 200:
             result["error"] = f"HTTP {response.status_code}"
+            status = response.status_code
+            if status == 429:
+                result["failure_code"] = "rate_limit"
+            elif status in (401, 403):
+                result["failure_code"] = "access_denied"
+            elif 300 <= status < 400:
+                result["failure_code"] = "redirect"
+            else:
+                result["failure_code"] = "http_error"
             result["worker_error"] = True
             return result
 
@@ -781,13 +833,25 @@ def check_one(
         except ValueError:
             result["error"] = "检测地址返回非 JSON，请核对 DOMAIN 是否指向检测 Worker 的 /check"
             result["worker_error"] = True
+            result["failure_code"] = "invalid_response"
             return result
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or "success" not in payload:
             result["error"] = "Worker 返回格式异常"
             result["worker_error"] = True
+            result["failure_code"] = "invalid_response"
             return result
 
-        success = as_bool(payload.get("success"))
+        raw_success = payload["success"]
+        if not (
+            isinstance(raw_success, bool)
+            or (isinstance(raw_success, str) and raw_success.strip().lower() in {"true", "false", "1", "0", "yes", "no"})
+            or (isinstance(raw_success, (int, float)) and raw_success in (0, 1))
+        ):
+            result["error"] = FAILURE_LABELS["invalid_response"]
+            result["worker_error"] = True
+            result["failure_code"] = "invalid_response"
+            return result
+        success = as_bool(raw_success)
         result["success"] = success
         result["status"] = "success" if success else "failed"
         try:
@@ -798,12 +862,16 @@ def check_one(
             pass
         result["colo"] = payload.get("colo")
         if not success:
-            error = str(payload.get("error") or payload.get("message") or "check failed")
-            error = error.replace(url, "[检测地址]").replace(worker_base, "[检测地址]")
-            host = urlsplit(worker_base).hostname
-            if host:
-                error = re.sub(re.escape(host), "[检测主机]", error, flags=re.I)
-            result["error"] = error
+            # Classify remote text, but never persist or publish it.
+            error = str(payload.get("error") or payload.get("message") or "").lower()
+            if "timeout" in error or "timed out" in error or "超时" in error:
+                code = "reported_timeout"
+            elif "handshake" in error or "握手" in error:
+                code = "reported_handshake"
+            else:
+                code = "check_failed"
+            result["failure_code"] = code
+            result["error"] = FAILURE_LABELS[code]
 
         exit_info = payload.get("exit")
         if not isinstance(exit_info, dict):
@@ -825,8 +893,17 @@ def check_one(
             }
             result["residential"] = classify_network(org, exit_info.get("is_datacenter"))
         return result
-    except Exception as exc:  # noqa: BLE001 - 单节点失败不影响整体
-        return new_result(node, error=f"{type(exc).__name__}: {exc}", worker_error=True)
+    except requests.exceptions.SSLError:
+        code = "tls"
+    except requests.exceptions.Timeout:
+        code = "timeout"
+    except requests.exceptions.ConnectionError:
+        code = "connection"
+    except Exception:  # noqa: BLE001 - 单节点异常不影响整体，也不打印请求 URL
+        code = "worker_error"
+    result = new_result(node, error=FAILURE_LABELS[code], worker_error=True, failure_code=code)
+    result["request_submitted"] = True
+    return result
 
 
 def check_all(
@@ -834,64 +911,93 @@ def check_all(
     session: requests.Session,
     cfg: Config,
 ) -> tuple[list[dict[str, Any]], int]:
-    """并发检测；返回 (结果列表, 因整体超时未完成的数量)。
-
-    到达整体截止时间后立即返回：排队中的任务被取消，仍在运行的请求不再等待。
-    """
+    """Limit outstanding requests, stop on service-wide failures, and honor the run deadline."""
     results: list[dict[str, Any]] = []
-    futures = {}
-    pending = set()
+    pending = {}
+    next_index = 0
     timed_out = 0
+    stopped = False
     deadline = time.monotonic() + cfg.deadline_s
     pool = ThreadPoolExecutor(max_workers=cfg.concurrency)
-    try:
-        for node in nodes:
-            if time.monotonic() >= deadline:
-                results.append(new_result(node, error="整体检测超时，未完成"))
-                timed_out += 1
-                continue
-            try:
-                future = pool.submit(check_one, node, session, cfg.worker_base, cfg.check_timeout)
-            except RuntimeError as exc:
-                results.append(new_result(node, error=f"{type(exc).__name__}: 提交检测失败", worker_error=True))
-                continue
-            futures[future] = node
-            pending.add(future)
-        completed = []
+
+    def accept(future):
+        nonlocal stopped
+        node = pending.pop(future)
         try:
-            for future in as_completed(futures, timeout=max(0.0, deadline - time.monotonic())):
-                pending.discard(future)
-                completed.append(future)
-        except TimeoutError:
-            log("CLOUDFLARE WORKER", f"整体检测超时（{cfg.deadline_s:.0f}s），未完成的节点按失败处理")
-        # 在取消任务前截取已完成结果，保留刚好在截止附近返回的请求。
-        finished = {future for future in pending if future.done() and not future.cancelled()}
-        pending.difference_update(finished)
-        completed.extend(finished)
-        for future in completed:
+            result = future.result()
+        except Exception:
+            result = new_result(
+                node, error=FAILURE_LABELS["worker_error"], worker_error=True, failure_code="worker_error",
+            )
+        result["request_submitted"] = True
+        results.append(result)
+        if result.get("failure_code") in STOP_FAILURE_CODES:
+            stopped = True
+
+    # Batch size is at most concurrency; no unbounded queue of Worker requests.
+    try:
+        while next_index < len(nodes) and not stopped and time.monotonic() < deadline:
+            batch_end = min(next_index + cfg.concurrency, len(nodes))
+            while next_index < batch_end and time.monotonic() < deadline:
+                node = nodes[next_index]
+                next_index += 1
+                try:
+                    pending[pool.submit(check_one, node, session, cfg.worker_base, cfg.check_timeout)] = node
+                except RuntimeError:
+                    results.append(new_result(
+                        node, error=FAILURE_LABELS["submission"], worker_error=True, failure_code="submission",
+                    ))
             try:
-                results.append(future.result())
-            except Exception as exc:
-                results.append(new_result(futures[future], error=f"{type(exc).__name__}: 检测异常", worker_error=True))
+                for future in as_completed(pending, timeout=max(0.0, deadline - time.monotonic())):
+                    accept(future)
+            except TimeoutError:
+                break
+        # A request may have completed just as the deadline expired.
+        for future in list(pending):
+            if future.done() and not future.cancelled():
+                accept(future)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
-    for future in pending:
-        results.append(new_result(futures[future], error="整体检测超时，未完成"))
+    for node in pending.values():
+        result = new_result(node, error="整体检测超时，未完成", failure_code="deadline")
+        result["request_submitted"] = True  # Conservative upper bound; may have been cancelled before sending.
+        results.append(result)
         timed_out += 1
+    for node in nodes[next_index:]:
+        if stopped:
+            results.append(new_result(node, error=FAILURE_LABELS["aborted"], failure_code="aborted"))
+        else:
+            results.append(new_result(node, error="整体检测超时，未完成", failure_code="deadline"))
+            timed_out += 1
+    if timed_out:
+        log("CLOUDFLARE WORKER", f"整体检测超时，{timed_out} 个任务未完成")
     return results, timed_out
 
 
-def summarize_failures(results: Iterable[dict[str, Any]], limit: int = 8) -> dict[str, int]:
-    """失败原因归类计数。异常信息只取类型名（冒号前），避免把 Worker 地址写进公开产物。"""
+def summarize_failures(results: Iterable[dict[str, Any]], limit: int = 12) -> dict[str, int]:
+    """Return controlled categories only; never disclose arbitrary remote or exception text."""
     counter: Counter[str] = Counter()
     for item in results:
         if item.get("success"):
             continue
-        text = str(item.get("error") or "未知").strip()
-        key = text if text.startswith("HTTP ") else text.split(":", 1)[0].strip()
-        key = re.sub(r"[|\r\n]", " ", key)
-        counter[key[:60] or "未知"] += 1
+        code = item.get("failure_code")
+        if code == "http_error":
+            http = re.fullmatch(r"HTTP [1-5]\d{2}", str(item.get("error") or ""))
+            label = http.group() if http else FAILURE_LABELS[code]
+        elif code in FAILURE_LABELS:
+            label = FAILURE_LABELS[code]
+        else:
+            # Compatibility with existing result dictionaries; match only known literals.
+            error = str(item.get("error") or "")
+            http = re.match(r"^HTTP ([1-5]\d{2})(?:\s|$)", error)
+            if http:
+                label = f"HTTP {http.group(1)}"
+            elif error.startswith("ConnectionError:"):
+                label = "ConnectionError"
+            else:
+                label = FAILURE_LABELS["unknown"]
+        counter[label] += 1
     return dict(counter.most_common(limit))
 
 
@@ -1021,7 +1127,9 @@ def build_outputs(
     stats = {
         "raw_nodes": raw_count,
         "sstp_nodes": sstp_count,
-        "checked": len(results),
+        "checked": len(results),  # Legacy field: planned candidates, including skipped tasks.
+        "submitted": sum(1 for r in results if r.get("request_submitted", True)),
+        "not_submitted": sum(1 for r in results if not r.get("request_submitted", True)),
         "success": len(available),
         "failed": len(results) - len(available),
         "worker_errors": sum(1 for r in results if r.get("worker_error")),
@@ -1128,8 +1236,7 @@ def write_outputs(data: dict[str, Any], cfg: Config, nodes_text: str) -> tuple[s
     html_path = os.path.join(cfg.public_dir, "index.html")
     nodes_path = os.path.join(cfg.public_dir, "nodes.txt")
 
-    atomic_write_text(data_path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
-
+    serialized_data = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     if os.path.exists(cfg.template_html):
         with open(cfg.template_html, "r", encoding="utf-8") as handle:
             html = handle.read()
@@ -1141,12 +1248,13 @@ def write_outputs(data: dict[str, Any], cfg: Config, nodes_text: str) -> tuple[s
             ".then(d=>out.textContent=JSON.stringify(d.stats,null,2))"
             ".catch(e=>out.textContent='加载失败: '+e)</script></html>"
         )
+    atomic_write_text(data_path, serialized_data)
     atomic_write_text(html_path, html)
     atomic_write_text(nodes_path, nodes_text)
     return data_path, html_path, nodes_path
 
 
-def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> None:
+def write_step_summary(data: dict[str, Any], nodes_count: int | None, cfg: Config, reason: str = "") -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
     if not summary_path:
         return
@@ -1157,12 +1265,16 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
         f"| SSTP 原始候选 | {stats['sstp_nodes']} |\n",
         f"| 新增 443 候选 | {stats.get('extra_443_candidates', 0)} |\n",
         f"| 去重后候选 | {stats.get('unique_candidates', stats['checked'])} |\n",
-        f"| 已检测 | {stats['checked']} |\n",
-        f"| 可用 | {stats['success']} |\n",
-        f"| 失败 | {stats['failed']}（Worker 异常 {stats['worker_errors']}）|\n",
+        f"| 计划检测 | {stats['checked']} |\n",
+        f"| 已提交（请求数上界） | {stats.get('submitted', stats['checked'])} |\n",
+        f"| 未提交 | {stats.get('not_submitted', 0)} |\n",
+        f"| 本轮请求预算 | {cfg.effective_request_limit} |\n",
+        f"| 超时未完成 | {stats['timed_out']} |\n",
+        f"| 检测成功 | {stats['success']} |\n",
+        f"| 未成功（含未检测） | {stats['failed']}（Worker 异常 {stats['worker_errors']}）|\n",
         f"| 国家/地区 | {stats['countries']} |\n",
         f"| 住宅 / 机房 / 未知 | {stats['residential_est']} / {stats['datacenter_est']} / {stats['unknown_est']} |\n",
-        f"| 发布节点行数 | {nodes_count} |\n",
+        f"| 发布节点行数 | {nodes_count if nodes_count is not None else '未发布'} |\n",
         f"| 用时 | {data['duration_s']}s |\n",
         f"| 数据源 | {data['source']} |\n",
     ]
@@ -1177,8 +1289,10 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
     reasons = stats.get("fail_reasons") or {}
     if reasons:
         rows.append("\n**失败原因 Top**\n\n| 原因 | 数量 |\n| :--- | ---: |\n")
-        for reason, count in reasons.items():
-            rows.append(f"| {reason} | {count} |\n")
+        for category, count in reasons.items():
+            rows.append(f"| {category} | {count} |\n")
+    if reason:
+        rows.append(f"\n**本轮未发布：** {reason}。旧 Pages 产物保持原状。\n")
     rows.append(f"\n订阅地址：`{cfg.nodes_url}`\n")
     with open(summary_path, "a", encoding="utf-8") as handle:
         handle.write("".join(rows))
@@ -1197,7 +1311,7 @@ def main(*, check_config: bool = False) -> None:
     if check_config:
         if not Path(cfg.template_html).is_file():
             die("配置", "缺少仪表盘模板 web/index.html")
-        limit = f"{cfg.max_check_nodes} 次" if cfg.max_check_nodes else "全部候选（未设上限）"
+        limit = f"{cfg.effective_request_limit} 次"
         log("配置自检", f"检测地址格式通过；实际运行时每轮最多送检：{limit}。")
         log("配置自检", "本次检测请求 0 次。服务连通性和 Secret 指向的实际服务需在线确认。")
         return
@@ -1206,7 +1320,12 @@ def main(*, check_config: bool = False) -> None:
     check_session = make_session(pool_size=cfg.concurrency, retries=0)
     log("CONFIG", f"并发 {cfg.concurrency}, 单节点超时 {cfg.check_timeout}s, 整体截止 {cfg.deadline_s}s, 分组方式 {cfg.group_by}")
 
-    rows, sstp_nodes, source = collect_sstp_nodes(cfg, fetch_session)
+    try:
+        rows, sstp_nodes, source = collect_sstp_nodes(cfg, fetch_session)
+    except SystemExit:
+        data = build_outputs([], 0, 0, "unavailable", time.time() - started, 0, cfg.group_by)
+        write_step_summary(data, None, cfg, "数据源没有可用的候选，本轮检测请求为零")
+        raise
     raw_count = len(rows)
     sstp_count = len(sstp_nodes)
 
@@ -1215,11 +1334,10 @@ def main(*, check_config: bool = False) -> None:
     extra_443 = len(candidates) - len(original_nodes)
     unique_nodes = prioritize(candidates)
     deduped_count = len(unique_nodes)
-    if cfg.max_check_nodes > 0:
-        unique_nodes = unique_nodes[: cfg.max_check_nodes]
+    unique_nodes = unique_nodes[: cfg.effective_request_limit]
 
     log("VPN GATE", f"原始节点 {raw_count}, SSTP {sstp_count}, 新增 443 候选 {extra_443}, 去重后 {deduped_count}, 实际送检 {len(unique_nodes)}")
-    log("CLOUDFLARE WORKER", f"提交检测: {len(unique_nodes)}")
+    log("CLOUDFLARE WORKER", f"计划检测: {len(unique_nodes)}，本轮请求预算 {cfg.effective_request_limit}")
 
     check_started = time.time()
     results, timed_out = check_all(unique_nodes, check_session, cfg)
@@ -1233,19 +1351,26 @@ def main(*, check_config: bool = False) -> None:
     for reason, count in summarize_failures(results).items():
         log("CLOUDFLARE WORKER", f"  失败原因: {reason} × {count}")
 
-    if unique_nodes and not success and len(worker_errors) == len(unique_nodes):
-        die("CLOUDFLARE WORKER", "检测 Worker 全部请求异常，本次不发布（保留上一次产物）")
-
-    if unique_nodes and not success:
-        die("RESULT", "所有节点检测失败，本次不发布（保留上一次产物）")
-
+    submitted = sum(1 for result in results if result.get("request_submitted"))
+    log("CLOUDFLARE WORKER", f"已提交 {submitted}，未提交 {len(results) - submitted}")
+    stop_codes = {r.get("failure_code") for r in results} & STOP_FAILURE_CODES
     ratio = len(success) / len(unique_nodes) if unique_nodes else 0.0
-    if cfg.min_success_ratio > 0 and ratio < cfg.min_success_ratio:
-        die(
-            "RESULT",
-            f"成功率 {ratio:.1%} 低于阈值 {cfg.min_success_ratio:.1%}，"
-            "本次不发布（保留上一次产物）；确认无误可调低 MIN_SUCCESS_RATIO",
-        )
+    reason = ""
+    if stop_codes:
+        reason = "检测服务触发保护（" + "、".join(FAILURE_LABELS[code] for code in sorted(stop_codes)) + "）"
+    elif timed_out:
+        reason = "整轮检测未在截止时间内完成"
+    elif not success:
+        reason = "本轮没有成功检测结果"
+    elif len(worker_errors) / max(1, submitted) > cfg.max_worker_error_ratio:
+        reason = "检测服务异常比例超过发布保护阈值"
+    elif ratio < cfg.min_success_ratio:
+        reason = f"检测成功率 {ratio:.1%} 低于阈值 {cfg.min_success_ratio:.1%}"
+    if reason:
+        data = build_outputs(results, raw_count, sstp_count, source, time.time() - started, timed_out, cfg.group_by)
+        data["stats"].update(extra_443_candidates=extra_443, unique_candidates=deduped_count)
+        write_step_summary(data, None, cfg, reason)
+        die("RESULT", reason + "；本次不发布（保留上一次产物）")
 
     history = {}
     if cfg.history_file:
@@ -1268,20 +1393,21 @@ def main(*, check_config: bool = False) -> None:
 
     data["stats"]["extra_443_candidates"] = extra_443
     data["stats"]["unique_candidates"] = deduped_count
+    data["stats"]["request_budget"] = cfg.effective_request_limit
     edge_hosts = get_combined_edge_hosts(cfg, fetch_session)
     # 先生成并校验订阅内容，通过后才写任何文件，避免空订阅覆盖上一份结果
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
     if nodes_count == 0:
-        die(
-            "RESULT",
-            f"检测成功 {len(success)} 个，但按当前配额筛选后订阅为空，本次不发布（保留上一次产物）；"
-            "请检查各类 MAX_*_PER_COUNTRY 配额",
-        )
+        reason = f"检测成功 {len(success)} 个，但按当前配置筛选后订阅为空"
+        write_step_summary(data, None, cfg, reason)
+        die("RESULT", reason + "；本次不发布（保留上一次产物）")
 
     record_publish_counts(data, cfg)
     if data["stats"]["published"] != nodes_count:
-        die("RESULT", "发布统计与订阅行数不一致，拒绝发布")
+        reason = "发布统计与订阅行数不一致"
+        write_step_summary(data, None, cfg, reason)
+        die("RESULT", reason + "，拒绝发布")
     log_country_table(data)
     if data["stats"]["country_mismatch"]:
         log(

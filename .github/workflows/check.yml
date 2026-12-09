@@ -11,13 +11,13 @@ on:
         type: boolean
         default: false
       max_nodes:
-        description: '本轮候选上限（留空用仓库变量，0 = 全部）'
+        description: '本轮候选上限（留空用仓库变量，0 = 使用请求预算）'
         required: false
         default: ''
       concurrency:
         description: '并发数（建议 16–32）'
         required: false
-        default: '32'
+        default: '16'
       timeout:
         description: '单节点检测超时（秒）'
         required: false
@@ -33,8 +33,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '32' }}
+  CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '16' }}
   CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
+  CHECK_REQUEST_BUDGET: ${{ vars.CHECK_REQUEST_BUDGET || '200' }}
+  MAX_WORKER_ERROR_RATIO: ${{ vars.MAX_WORKER_ERROR_RATIO || '0.5' }}
   MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || vars.MAX_CHECK_NODES || '0' }}
   # 以下可在 Settings → Secrets and variables → Actions → Variables 里覆盖，不用改代码
   MIN_SUCCESS_RATIO: ${{ vars.MIN_SUCCESS_RATIO || '0' }}

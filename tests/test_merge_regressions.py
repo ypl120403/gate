@@ -112,7 +112,7 @@ def test_worker_address_removed_from_failure_summary():
     result = run_check({"success": False, "error": "HTTP 503 from w.example.net"})
     summary = vpngate.summarize_failures([result])
     assert "w.example.net" not in str(summary)
-    assert summary == {"HTTP 503 from [检测主机]": 1}
+    assert summary == {vpngate.FAILURE_LABELS["check_failed"]: 1}
 
 
 def test_endpoint_rejects_scoped_ipv6():
