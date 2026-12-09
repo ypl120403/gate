@@ -183,7 +183,7 @@ def test_submission_error_is_recorded_and_pool_is_cleaned(monkeypatch):
 
 def test_workflow_has_schedule_and_history_cache():
     workflow = (Path(vpngate.REPO_DIR) / ".github/workflows/check.yml").read_text(encoding="utf-8")
-    assert "cron: '17 * * * *'" in workflow
+    assert "cron: '47 * * * *'" in workflow
     assert "actions/cache/restore@v4" in workflow
     assert "actions/cache/save@v4" in workflow
     assert "MAX_UNKNOWN_PER_COUNTRY:" in workflow

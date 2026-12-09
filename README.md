@@ -43,7 +43,7 @@ GitHub Actions (手动或 cron)
    - 仪表盘：`https://<你的用户名>.github.io/<仓库名>/`
 5. 把订阅地址填入 edgetunnel 后台的「自定义优选 IP / 订阅」中。
 
-## v1.2.1 运行可靠性与请求保护
+## v1.2.2 运行可靠性与请求保护
 
 教程中的工作流在本仓库对应 `.github/workflows/check.yml`。GitHub Actions 运行 Python，检测服务接收请求，GitHub Pages 发布 `nodes.txt`。edgetunnel 后台使用这个文件地址，客户端使用 edgetunnel 生成的订阅。仓库会从仓库名推导默认 Pages 地址。
 
@@ -67,12 +67,12 @@ GitHub Actions (手动或 cron)
 
 ## 自动更新
 
-工作流默认每小时的第 17 分钟（UTC）自动检测一次，也可以在 Actions 手动触发。
+工作流默认每小时的第 47 分钟（UTC）自动检测一次，也可以在 Actions 手动触发。
 
 ```yaml
 on:
   schedule:
-    - cron: '17 * * * *'
+    - cron: '47 * * * *'
 ```
 
 GitHub 调度可能延迟，且长期不活跃的公开仓库可能自动停用定时任务。可在仓库 Actions 中关闭工作流，或删除 YAML 的 schedule 段以恢复仅手动更新。
