@@ -10,6 +10,10 @@ on:
         description: '仅校验配置（零 Worker 请求，跳过发布）'
         type: boolean
         default: false
+      reuse_run_id:
+        description: '仅重新发布最近两小时内的已有产物（填写旧 Actions 运行 ID；不检测）'
+        required: false
+        default: ''
       max_nodes:
         description: '本轮候选上限（留空用仓库变量，0 = 使用请求预算）'
         required: false
@@ -25,8 +29,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: ${{ inputs.config_only && 'gate-config-preview' || 'gate-check' }}
@@ -67,12 +69,9 @@ jobs:
         run: python vpngate.py --check-config
 
   check:
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.config_only }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.config_only && inputs.reuse_run_id == '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -111,6 +110,77 @@ jobs:
           DOMAIN: ${{ secrets.DOMAIN }}
         run: python vpngate.py
 
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+      - name: Save recent detection history
+        continue-on-error: true
+        if: ${{ hashFiles('.gate-history.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .gate-history.json
+          key: gate-history-${{ github.run_id }}-${{ github.run_attempt }}
+
+
+  recover:
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.config_only && inputs.reuse_run_id != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify prior run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.reuse_run_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::运行 ID 必须是数字"
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID" |
+            jq -e --arg branch "$GITHUB_REF_NAME" '
+              .path == ".github/workflows/check.yml" and .head_branch == $branch
+              and .status == "completed" and (.conclusion == "success" or .conclusion == "failure")
+            ' >/dev/null
+
+      - name: Download previous Pages artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: github-pages
+          path: previous-pages
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.reuse_run_id }}
+
+      - name: Validate previous artifact offline
+        run: python pages_recovery.py previous-pages/artifact.tar recovered-public
+
+      - name: Upload recovered artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: recovered-public
+
+  deploy:
+    needs: [check, recover]
+    if: ${{ !cancelled() && (needs.check.result == 'success' || needs.recover.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Ensure GitHub Pages is enabled
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -154,22 +224,9 @@ jobs:
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: public
-
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
-
-      - name: Save recent detection history
-        continue-on-error: true
-        if: ${{ hashFiles('.gate-history.json') != '' }}
-        uses: actions/cache/save@v4
-        with:
-          path: .gate-history.json
-          key: gate-history-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Show site URL
         run: |

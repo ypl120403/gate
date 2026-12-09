@@ -187,4 +187,7 @@ def test_workflow_has_schedule_and_history_cache():
     assert "actions/cache/restore@v4" in workflow
     assert "actions/cache/save@v4" in workflow
     assert "MAX_UNKNOWN_PER_COUNTRY:" in workflow
-    assert workflow.index("Deploy to GitHub Pages") < workflow.index("Save recent detection history")
+    assert workflow.index("Upload artifact") < workflow.index("Save recent detection history")
+    assert workflow.index("Save recent detection history") < workflow.index("Deploy to GitHub Pages")
+    assert "needs: [check, recover]" in workflow
+    assert "inputs.reuse_run_id == ''" in workflow
