@@ -26,6 +26,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -54,6 +55,8 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 SCHEMA_VERSION = 1
 DEFAULT_REQUEST_BUDGET = 200
 MAX_CONCURRENCY = 32
+CONNECT_TIMEOUT = 8.0
+MAX_CONFIG_B64_LENGTH = 128 * 1024
 STOP_FAILURE_CODES = frozenset({"rate_limit", "access_denied", "redirect", "invalid_response"})
 FAILURE_LABELS = {
     "rate_limit": "HTTP 429 限流",
@@ -277,6 +280,60 @@ def _is_ipv6(text: str) -> bool:
     return True
 
 
+def normalize_hostname(host: str) -> str | None:
+    """Validate a bare DNS hostname or IPv4 address without stripping arbitrary suffixes."""
+    if not isinstance(host, str) or not 0 < len(host) <= 253 or not all(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+        for label in host.split(".")
+    ):
+        return None
+    if "." in host and all(part.isdecimal() for part in host.split(".")):
+        try:
+            return str(ipaddress.IPv4Address(host))
+        except ValueError:
+            return None
+    return host.lower()
+
+
+def clean_text(value: Any, limit: int = 160) -> str:
+    """Keep bounded, single-line display text; discard structured or control-character input."""
+    if not isinstance(value, str):
+        return ""
+    text = "".join(" " if unicodedata.category(char) in {"Cc", "Cf", "Cs"} else char for char in value[:limit * 4])
+    return " ".join(text.split())[:limit]
+
+
+def country_code(value: Any) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    return text.upper() if re.fullmatch(r"[A-Za-z]{2}", text) else ""
+
+
+def valid_ip(value: Any) -> str | None:
+    if not isinstance(value, str) or "%" in value:
+        return None
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError:
+        return None
+
+
+def nonnegative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value <= 2**63 - 1 else None
+    text = value.strip()
+    if not re.fullmatch(r"[0-9]{1,19}", text):
+        return None
+    number = int(text)
+    return number if number <= 2**63 - 1 else None
+
+
+def request_timeout(read_timeout: float) -> tuple[float, float]:
+    """Bound connection setup independently from the response read timeout."""
+    return min(CONNECT_TIMEOUT, read_timeout), read_timeout
+
+
 def normalize_endpoint(raw: str) -> str | None:
     """把 `IP:端口` / 域名 / IPv6 归一化成可用的 `host:port` 或 `[v6]:port`。"""
     text = (raw or "").strip()
@@ -317,17 +374,8 @@ def normalize_endpoint(raw: str) -> str | None:
         return None
     if ":" in host:
         return f"[{ipaddress.IPv6Address(host)}]:{port_number}"
-    if len(host) > 253 or not all(
-        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
-        for label in host.split(".")
-    ):
-        return None
-    if "." in host and all(part.isdecimal() for part in host.split(".")):
-        try:
-            host = str(ipaddress.IPv4Address(host))
-        except ValueError:
-            return None
-    return f"{host.lower()}:{port_number}"
+    normalized = normalize_hostname(host)
+    return f"{normalized}:{port_number}" if normalized else None
 
 
 def parse_edge_hosts(raw: str) -> list[str]:
@@ -357,6 +405,8 @@ def derive_nodes_url() -> str:
     if "/" in repo:
         owner, name = repo.split("/", 1)
         if owner and name:
+            if name.lower() == f"{owner.lower()}.github.io":
+                return f"https://{owner}.github.io/nodes.txt"
             return f"https://{owner}.github.io/{name}/nodes.txt"
     return "https://<owner>.github.io/<repo>/nodes.txt"
 
@@ -490,8 +540,8 @@ def make_session(
 # 数据抓取与解析
 # ---------------------------------------------------------------------------
 def fetch_primary_rows(cfg: Config, session: requests.Session) -> list[dict[str, Any]]:
-    log("VPN GATE", f"获取官方 API: {cfg.vpngate_api}")
-    resp = session.get(cfg.vpngate_api, timeout=cfg.http_timeout)
+    log("VPN GATE", "获取官方 API")
+    resp = session.get(cfg.vpngate_api, timeout=request_timeout(cfg.http_timeout))
     resp.raise_for_status()
     return parse_csv(resp.text)
 
@@ -506,8 +556,8 @@ def mirror_age_hours(data: Any) -> float | None:
 
 
 def fetch_mirror_rows(cfg: Config, session: requests.Session) -> list[dict[str, Any]]:
-    log("VPN GATE", f"回退镜像: {cfg.vpngate_mirror}")
-    resp = session.get(cfg.vpngate_mirror, timeout=cfg.http_timeout)
+    log("VPN GATE", "回退镜像")
+    resp = session.get(cfg.vpngate_mirror, timeout=request_timeout(cfg.http_timeout))
     resp.raise_for_status()
     data = resp.json()
     age = mirror_age_hours(data)
@@ -593,8 +643,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
             continue
 
         def to_int(index: int | None) -> int | None:
-            raw = cell(index)
-            return int(raw) if raw.isdigit() else None
+            return nonnegative_int(cell(index))
 
         rows.append(
             {
@@ -623,30 +672,28 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
     for server in servers:
         if not isinstance(server, dict):
             continue
-        host = str(server.get("hostname") or server.get("host") or "").strip()
-        ip = str(server.get("ip") or "").strip()
+        def text_value(*keys: str) -> str:
+            for key in keys:
+                value = server.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            return ""
+
+        host = text_value("hostname", "host")
+        ip = text_value("ip")
         if not host or not ip:
             continue
 
         def as_int(key: str) -> int | None:
-            try:
-                return int(str(server.get(key) or "").strip())
-            except (TypeError, ValueError):
-                return None
+            return nonnegative_int(server.get(key))
 
         rows.append(
             {
                 "host": host,
                 "ip": ip,
-                "country_long": str(
-                    server.get("countrylong") or server.get("country_long") or server.get("country") or ""
-                ).strip(),
-                "country_short": str(
-                    server.get("countryshort") or server.get("country_short") or ""
-                ).strip(),
-                "config_b64": str(
-                    server.get("openvpn_configdata_base64") or server.get("config_b64") or ""
-                ).strip(),
+                "country_long": text_value("countrylong", "country_long", "country"),
+                "country_short": text_value("countryshort", "country_short"),
+                "config_b64": text_value("openvpn_configdata_base64", "config_b64"),
                 "ping": as_int("ping"),
                 "score": as_int("score"),
             }
@@ -683,7 +730,7 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
     nodes: list[Node] = []
     for row in rows:
         config_b64 = row.get("config_b64") or ""
-        if not config_b64:
+        if not isinstance(config_b64, str) or not config_b64 or len(config_b64) > MAX_CONFIG_B64_LENGTH:
             continue
         try:
             config = base64.b64decode(config_b64, validate=False).decode("utf-8", "replace")
@@ -694,26 +741,32 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
         match = _REMOTE_RE.search(config)
         if not match:
             continue
-        port = int(match.group(2))
-        if not 1 <= port <= 65535:
+        port = nonnegative_int(match.group(2))
+        if port is None or not 1 <= port <= 65535:
             continue
 
-        host = (row.get("host") or "").strip().lower()
+        raw_host = row.get("host")
+        if not isinstance(raw_host, str):
+            continue
+        host = raw_host.strip()
+        # A short VPN Gate name is expanded only after validation.
+        host = normalize_hostname(host)
         if not host:
             continue
-        # VPN Gate 主机名有时是 public-vpn-153，有时已是完整域名
         if "." not in host:
-            host = f"{host}.opengw.net"
+            host = normalize_hostname(f"{host}.opengw.net")
+        if not host:
+            continue
 
         nodes.append(
             Node(
                 host=host,
                 port=port,
-                ip=(row.get("ip") or "").strip(),
-                country=(row.get("country_long") or "").strip(),
-                country_code=(row.get("country_short") or "").strip().upper(),
-                ping=row.get("ping"),
-                score=row.get("score"),
+                ip=valid_ip(row.get("ip")) or "",
+                country=clean_text(row.get("country_long")),
+                country_code=country_code(row.get("country_short")),
+                ping=nonnegative_int(row.get("ping")),
+                score=nonnegative_int(row.get("score")),
             )
         )
     return nodes
@@ -813,7 +866,7 @@ def check_one(
     result["request_submitted"] = True
     url = worker_base + quote(f"{node.host}:{node.port}", safe="")
     try:
-        response = session.get(url, timeout=timeout, allow_redirects=False)
+        response = session.get(url, timeout=request_timeout(timeout), allow_redirects=False)
         if response.status_code != 200:
             result["error"] = f"HTTP {response.status_code}"
             status = response.status_code
@@ -860,7 +913,7 @@ def check_one(
                 result["latency_ms"] = latency
         except (TypeError, ValueError, OverflowError):
             pass
-        result["colo"] = payload.get("colo")
+        result["colo"] = clean_text(payload.get("colo"), 16) or None
         if not success:
             # Classify remote text, but never persist or publish it.
             error = str(payload.get("error") or payload.get("message") or "").lower()
@@ -880,18 +933,23 @@ def check_one(
             asn = exit_info.get("asn") or {}
             if not isinstance(asn, dict):  # 有的接口直接返回 ASN 数字
                 asn = {"asn": asn if isinstance(asn, (int, str)) and not isinstance(asn, bool) else None}
-            org = str(asn.get("org") or asn.get("name") or "")
+            org = clean_text(asn.get("org") or asn.get("name"))
+            flag = exit_info.get("is_datacenter")
+            flag = flag if type(flag) is bool else None
+            asn_value = asn.get("asn")
+            if isinstance(asn_value, str):
+                asn_value = asn_value.upper().removeprefix("AS")
             result["exit"] = {
-                "ip": exit_info.get("ip"),
-                "country": exit_info.get("country"),
-                "country_code": exit_info.get("country_code"),
-                "city": exit_info.get("city"),
-                "continent": exit_info.get("continent"),
-                "asn": asn.get("asn"),
+                "ip": valid_ip(exit_info.get("ip")),
+                "country": clean_text(exit_info.get("country")) or None,
+                "country_code": country_code(exit_info.get("country_code")) or None,
+                "city": clean_text(exit_info.get("city")) or None,
+                "continent": clean_text(exit_info.get("continent")) or None,
+                "asn": nonnegative_int(asn_value),
                 "org": org,
-                "is_datacenter": exit_info.get("is_datacenter"),
+                "is_datacenter": flag,
             }
-            result["residential"] = classify_network(org, exit_info.get("is_datacenter"))
+            result["residential"] = classify_network(org, flag)
         return result
     except requests.exceptions.SSLError:
         code = "tls"
@@ -1010,10 +1068,10 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
         return []
     endpoints: list[str] = []
     seen: set[str] = set()
-    for url in (u.strip() for u in raw.split(",") if u.strip()):
+    for index, url in enumerate((u.strip() for u in raw.split(",") if u.strip()), start=1):
         try:
-            log("OPTIMAL API", f"请求优选 API: {url}")
-            response = session.get(url, timeout=min(cfg.http_timeout, 15))
+            log("OPTIMAL API", f"请求优选 API #{index}")
+            response = session.get(url, timeout=request_timeout(min(cfg.http_timeout, 15)))
             if response.status_code != 200:
                 log("OPTIMAL API", f"API 返回状态码异常: {response.status_code}")
                 continue
@@ -1031,7 +1089,7 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
                     count += 1
             log("OPTIMAL API", f"成功从 API 获取到 {count} 个优选端点，丢弃 {rejected} 个格式无效的地址")
         except Exception as exc:  # noqa: BLE001
-            log("OPTIMAL API", f"拉取优选 API 失败 ({url}): {exc}")
+            log("OPTIMAL API", f"拉取优选 API #{index} 失败: {type(exc).__name__}")
     return endpoints
 
 
@@ -1059,17 +1117,17 @@ def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]
 # ---------------------------------------------------------------------------
 def sanitize_remark(text: str) -> str:
     """备注会出现在 nodes.txt 的 `入口#备注$链接` 里，去掉分隔符与换行。"""
-    return re.sub(r"[#$\r\n]", "", text).strip() or "节点"
+    return re.sub(r"[#$]", "", clean_text(text)).strip() or "节点"
 
 
 def group_key(node: dict[str, Any], group_by: str) -> tuple[str, str]:
     """返回 (分组国家码, 国家名)。group_by=exit 时优先用 Worker 实测的出口国家。"""
     if group_by == "exit":
         exit_info = node.get("exit") or {}
-        code = str(exit_info.get("country_code") or "").upper()
-        if re.fullmatch(r"[A-Z]{2}", code):
-            return code, str(exit_info.get("country") or "")
-    return (node.get("country_code") or "").upper() or "??", str(node.get("country") or "")
+        code = country_code(exit_info.get("country_code"))
+        if code:
+            return code, clean_text(exit_info.get("country"))
+    return country_code(node.get("country_code")) or "??", clean_text(node.get("country"))
 
 
 def count_country_mismatch(nodes: Iterable[dict[str, Any]]) -> int:
@@ -1236,7 +1294,7 @@ def write_outputs(data: dict[str, Any], cfg: Config, nodes_text: str) -> tuple[s
     html_path = os.path.join(cfg.public_dir, "index.html")
     nodes_path = os.path.join(cfg.public_dir, "nodes.txt")
 
-    serialized_data = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    serialized_data = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if os.path.exists(cfg.template_html):
         with open(cfg.template_html, "r", encoding="utf-8") as handle:
             html = handle.read()
@@ -1282,7 +1340,9 @@ def write_step_summary(data: dict[str, Any], nodes_count: int | None, cfg: Confi
     if top:
         rows.append("\n**节点最多的 5 个国家/地区**\n\n| 国家/地区 | 数量 | 住宅 |\n| :--- | ---: | ---: |\n")
         for group in top:
-            rows.append(f"| {group['name']}（{group['code']}）| {group['count']} | {group['residential']} |\n")
+            code = country_code(group["code"]) or "??"
+            label = COUNTRY_ZH.get(code, code)
+            rows.append(f"| {label}（{code}）| {group['count']} | {group['residential']} |\n")
     mismatch = stats.get("country_mismatch", 0)
     if mismatch:
         rows.append(f"\n登记国家与实测出口国家不一致的节点：{mismatch} 个（GROUP_BY={data.get('group_by', 'registered')}）\n")
@@ -1447,4 +1507,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         die("INTERRUPT", "已被中断")
     except Exception as exc:  # noqa: BLE001
-        die("FATAL", f"程序异常: {type(exc).__name__}: {exc}")
+        die("FATAL", f"程序异常: {type(exc).__name__}")
