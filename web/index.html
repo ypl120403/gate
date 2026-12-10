@@ -154,7 +154,7 @@
       <button data-filter="residential">住宅</button>
       <button data-filter="datacenter">机房</button>
       <button data-filter="unknown">未识别</button>
-      <button id="copy-all">复制全部链接</button>
+      <button id="copy-all">复制全部检测成功链接</button>
       <a class="btn" href="nodes.txt" download="nodes.txt">下载 nodes.txt</a>
       <button id="refresh">刷新</button>
     </div>
@@ -314,6 +314,8 @@
             html += '<div class="node">' +
               '<span class="host">' + esc(n.host) + ':' + esc(n.port) + '</span>' +
               '<span class="pill ' + (n.residential === 'residential' ? 'res' : (n.residential === 'datacenter' ? 'dc' : '')) + '">' + kind + '</span>' +
+              (n.published === true ? '<span class="pill">已入订阅</span>' :
+                (n.published === false ? '<span class="pill">未入订阅</span>' : '')) +
               '<span class="muted">Worker ' + latency + '</span>' +
               (n.checked_at ? '<span class="muted">检测于 ' + esc(n.checked_at) + '</span>' : '') +
               (n.history_checks != null ? '<span class="muted">近期 ' + esc(n.history_successes) + '/' + esc(n.history_checks) + '</span>' : '') +
@@ -344,7 +346,7 @@
         });
         document.getElementById('copy-all').onclick = function () { copyText(allLinks.join('\n')); };
         document.getElementById('foot').textContent =
-          '当前显示 ' + total + ' 个节点；共 ' + allLinks.length + ' 个检测成功节点，每 5 分钟自动刷新。';
+          '当前显示 ' + total + ' 个节点；共 ' + allLinks.length + ' 个检测成功节点；实际发布数量以 nodes.txt 为准，每 5 分钟自动刷新。';
       }
 
       function load() {

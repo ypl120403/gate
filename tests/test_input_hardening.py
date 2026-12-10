@@ -93,19 +93,19 @@ def test_worker_request_uses_separate_timeouts_and_does_not_redirect(read_timeou
     calls = []
 
     class Session:
-        def get(self, url, timeout, *, allow_redirects):
-            calls.append((timeout, allow_redirects))
+        def get(self, url, timeout, *, allow_redirects, stream):
+            calls.append((timeout, allow_redirects, stream))
             return FakeResponse({"success": True})
 
     node = vpngate.Node("fixture.invalid", 443, "", "", "")
     result = vpngate.check_one(node, Session(), "https://checker.invalid/check?sstp=", read_timeout)
     assert result["success"]
-    assert calls == [(expected, False)]
+    assert calls == [(expected, False, True)]
 
 
 def test_source_error_logs_do_not_disclose_configured_urls(capsys):
     class Session:
-        def get(self, url, timeout):
+        def get(self, url, timeout, *, stream):
             raise RuntimeError("https://fixture.invalid/?token=private-marker")
 
     cfg = make_config(optimal_api="https://fixture.invalid/?token=private-marker")

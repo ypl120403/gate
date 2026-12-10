@@ -10,6 +10,7 @@ from typing import Any
 WINDOW = 8
 RETENTION_SECONDS = 14 * 24 * 3600
 MAX_RECORDS = 5000
+MAX_HISTORY_BYTES = 2 * 1024 * 1024
 History = dict[str, dict[str, Any]]
 
 
@@ -35,7 +36,14 @@ def _valid_history(records: dict[str, Any], now: float) -> History:
 
 def load_history(path: str) -> History:
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        with Path(path).open("rb") as handle:
+            raw = handle.read(MAX_HISTORY_BYTES + 1)
+        if len(raw) > MAX_HISTORY_BYTES:
+            raise ValueError("History file exceeds size limit")
+        try:
+            data = json.loads(raw)
+        except RecursionError as exc:
+            raise ValueError("History file nesting exceeds limit") from exc
     except FileNotFoundError:
         return {}
     if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("nodes"), dict):

@@ -7,7 +7,7 @@ import pytest
 
 import gate_history
 import vpngate
-from tests.helpers import make_config
+from tests.helpers import FakeResponse, make_config
 
 
 def node_result(host, kind="unknown", success=True, latency=20, port=443, **kwargs):
@@ -67,13 +67,9 @@ def test_invalid_configured_entries_are_counted(capsys):
 
 
 def test_invalid_api_entries_are_counted(capsys):
-    class Response:
-        status_code = 200
-        text = "valid.invalid:443\ncf_node.invalid:443\nvalid.invalid:443\n"
-
     class Session:
         def get(self, *_args, **_kwargs):
-            return Response()
+            return FakeResponse(content=b"valid.invalid:443\ncf_node.invalid:443\nvalid.invalid:443\n")
 
     assert vpngate.fetch_optimal_endpoints(make_config(optimal_api="https://fixture.invalid"), Session()) == [
         "valid.invalid:443"

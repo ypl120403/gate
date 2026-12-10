@@ -37,6 +37,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import ReadTimeoutError
 from urllib3.util.retry import Retry
 
 from gate_history import load_history, record_history, stability_score
@@ -57,12 +58,16 @@ DEFAULT_REQUEST_BUDGET = 200
 MAX_CONCURRENCY = 32
 CONNECT_TIMEOUT = 8.0
 MAX_CONFIG_B64_LENGTH = 128 * 1024
-STOP_FAILURE_CODES = frozenset({"rate_limit", "access_denied", "redirect", "invalid_response"})
+MAX_SOURCE_BYTES = 16 * 1024 * 1024
+MAX_CHECK_RESPONSE_BYTES = 256 * 1024
+MAX_ENTRY_RESPONSE_BYTES = 512 * 1024
+STOP_FAILURE_CODES = frozenset({"rate_limit", "access_denied", "redirect", "invalid_response", "response_too_large"})
 FAILURE_LABELS = {
     "rate_limit": "HTTP 429 限流",
     "access_denied": "HTTP 401/403 访问受限",
     "redirect": "HTTP 重定向",
     "invalid_response": "检测接口响应格式异常",
+    "response_too_large": "检测接口响应超过大小限制",
     "timeout": "检测请求超时",
     "tls": "TLS 握手或证书错误",
     "connection": "连接失败",
@@ -539,11 +544,29 @@ def make_session(
 # ---------------------------------------------------------------------------
 # 数据抓取与解析
 # ---------------------------------------------------------------------------
+class ResponseTooLarge(ValueError):
+    """A third-party response exceeded the maximum decoded body size."""
+
+
+def read_bounded_response(response: requests.Response, limit: int) -> bytes:
+    """Read a streaming response with a hard byte limit, including after decompression."""
+    declared = nonnegative_int(response.headers.get("Content-Length"))
+    if declared is not None and declared > limit:
+        raise ResponseTooLarge("Response body too large")
+    body = bytearray()
+    for chunk in response.iter_content(chunk_size=64 * 1024):
+        if len(body) + len(chunk) > limit:
+            raise ResponseTooLarge("Response body too large")
+        body.extend(chunk)
+    return bytes(body)
+
+
 def fetch_primary_rows(cfg: Config, session: requests.Session) -> list[dict[str, Any]]:
     log("VPN GATE", "获取官方 API")
-    resp = session.get(cfg.vpngate_api, timeout=request_timeout(cfg.http_timeout))
-    resp.raise_for_status()
-    return parse_csv(resp.text)
+    with session.get(cfg.vpngate_api, timeout=request_timeout(cfg.http_timeout), stream=True) as resp:
+        resp.raise_for_status()
+        body = read_bounded_response(resp, MAX_SOURCE_BYTES)
+    return parse_csv(body.decode("utf-8-sig", errors="replace"))
 
 
 def mirror_age_hours(data: Any) -> float | None:
@@ -557,9 +580,9 @@ def mirror_age_hours(data: Any) -> float | None:
 
 def fetch_mirror_rows(cfg: Config, session: requests.Session) -> list[dict[str, Any]]:
     log("VPN GATE", "回退镜像")
-    resp = session.get(cfg.vpngate_mirror, timeout=request_timeout(cfg.http_timeout))
-    resp.raise_for_status()
-    data = resp.json()
+    with session.get(cfg.vpngate_mirror, timeout=request_timeout(cfg.http_timeout), stream=True) as resp:
+        resp.raise_for_status()
+        data = json.loads(read_bounded_response(resp, MAX_SOURCE_BYTES))
     age = mirror_age_hours(data)
     if age is not None and age > 48:
         raise ConfigError(f"镜像数据已有 {age:.0f} 小时没有更新，拒绝消耗检测请求")
@@ -866,28 +889,33 @@ def check_one(
     result["request_submitted"] = True
     url = worker_base + quote(f"{node.host}:{node.port}", safe="")
     try:
-        response = session.get(url, timeout=request_timeout(timeout), allow_redirects=False)
-        if response.status_code != 200:
-            result["error"] = f"HTTP {response.status_code}"
-            status = response.status_code
-            if status == 429:
-                result["failure_code"] = "rate_limit"
-            elif status in (401, 403):
-                result["failure_code"] = "access_denied"
-            elif 300 <= status < 400:
-                result["failure_code"] = "redirect"
-            else:
-                result["failure_code"] = "http_error"
-            result["worker_error"] = True
-            return result
+        with session.get(url, timeout=request_timeout(timeout), allow_redirects=False, stream=True) as response:
+            if response.status_code != 200:
+                result["error"] = f"HTTP {response.status_code}"
+                status = response.status_code
+                if status == 429:
+                    result["failure_code"] = "rate_limit"
+                elif status in (401, 403):
+                    result["failure_code"] = "access_denied"
+                elif 300 <= status < 400:
+                    result["failure_code"] = "redirect"
+                else:
+                    result["failure_code"] = "http_error"
+                result["worker_error"] = True
+                return result
 
-        try:
-            payload = response.json()
-        except ValueError:
-            result["error"] = "检测地址返回非 JSON，请核对 DOMAIN 是否指向检测 Worker 的 /check"
-            result["worker_error"] = True
-            result["failure_code"] = "invalid_response"
-            return result
+            try:
+                payload = json.loads(read_bounded_response(response, MAX_CHECK_RESPONSE_BYTES))
+            except ResponseTooLarge:
+                result["error"] = FAILURE_LABELS["response_too_large"]
+                result["worker_error"] = True
+                result["failure_code"] = "response_too_large"
+                return result
+            except (ValueError, RecursionError):
+                result["error"] = "检测地址返回非 JSON，请核对 DOMAIN 是否指向检测 Worker 的 /check"
+                result["worker_error"] = True
+                result["failure_code"] = "invalid_response"
+                return result
         if not isinstance(payload, dict) or "success" not in payload:
             result["error"] = "Worker 返回格式异常"
             result["worker_error"] = True
@@ -955,8 +983,9 @@ def check_one(
         code = "tls"
     except requests.exceptions.Timeout:
         code = "timeout"
-    except requests.exceptions.ConnectionError:
-        code = "connection"
+    except requests.exceptions.ConnectionError as exc:
+        # requests wraps urllib3 read timeouts as ConnectionError during streaming.
+        code = "timeout" if any(isinstance(arg, ReadTimeoutError) for arg in exc.args) else "connection"
     except Exception:  # noqa: BLE001 - 单节点异常不影响整体，也不打印请求 URL
         code = "worker_error"
     result = new_result(node, error=FAILURE_LABELS[code], worker_error=True, failure_code=code)
@@ -1071,13 +1100,14 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
     for index, url in enumerate((u.strip() for u in raw.split(",") if u.strip()), start=1):
         try:
             log("OPTIMAL API", f"请求优选 API #{index}")
-            response = session.get(url, timeout=request_timeout(min(cfg.http_timeout, 15)))
-            if response.status_code != 200:
-                log("OPTIMAL API", f"API 返回状态码异常: {response.status_code}")
-                continue
+            with session.get(url, timeout=request_timeout(min(cfg.http_timeout, 15)), stream=True) as response:
+                if response.status_code != 200:
+                    log("OPTIMAL API", f"API 返回状态码异常: {response.status_code}")
+                    continue
+                body = read_bounded_response(response, MAX_ENTRY_RESPONSE_BYTES)
             count = 0
             rejected = 0
-            for line in response.text.splitlines():
+            for line in body.decode("utf-8-sig", errors="replace").splitlines():
                 if not line.strip():
                     continue
                 endpoint = normalize_endpoint(line)
@@ -1260,9 +1290,13 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
 
 def record_publish_counts(data: dict[str, Any], cfg: Config) -> None:
     """在产物序列化之前记录各地和全局实际发布数。"""
-    published = Counter(code for code, _ in select_for_publish(data, cfg))
+    selected = select_for_publish(data, cfg)
+    published = Counter(code for code, _ in selected)
+    chosen = {id(node) for _, node in selected}
     for code, group in data["countries"].items():
         group["published"] = published.get(code, 0)
+        for node in group["nodes"]:
+            node["published"] = id(node) in chosen
     data["stats"]["published"] = sum(published.values())
 
 

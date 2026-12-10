@@ -1,3 +1,7 @@
+import json
+
+import requests
+
 import vpngate
 from vpngate import Node
 
@@ -26,12 +30,32 @@ def make_config(**overrides):
 
 
 class FakeResponse:
-    def __init__(self, payload, status_code=200):
+    def __init__(self, payload=None, status_code=200, *, content=None, headers=None):
         self._payload = payload
+        self.content = content if content is not None else json.dumps(payload).encode()
+        self.headers = headers or {}
         self.status_code = status_code
+        self.closed = False
 
     def json(self):
         return self._payload
+
+    def iter_content(self, chunk_size):
+        for index in range(0, len(self.content), chunk_size):
+            yield self.content[index:index + chunk_size]
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.exceptions.HTTPError(f"HTTP {self.status_code}")
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
 
 
 class FakeSession:
@@ -39,8 +63,8 @@ class FakeSession:
         self._response = response
         self._error = error
 
-    def get(self, url, timeout=None, *, allow_redirects=False):
-        assert not allow_redirects
+    def get(self, url, timeout=None, *, allow_redirects=False, stream=True):
+        assert not allow_redirects and stream
         if self._error:
             raise self._error
         return self._response
