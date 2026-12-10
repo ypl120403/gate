@@ -11,6 +11,7 @@ import requests
 
 import gate_history
 import vpngate
+from gate_monitor import extract_metrics
 from tests.helpers import make_config, run_check
 from tests.test_integration import CHECK_OK, build_handler, make_csv, prepare_env
 
@@ -141,6 +142,23 @@ def test_excessive_service_errors_block_partial_publication(monkeypatch, tmp_pat
     assert not public.exists()
     assert "检测服务异常比例超过发布保护阈值" in summary
     assert "HTTP 503" in summary
+
+
+@pytest.mark.parametrize("status", [200, 429])
+def test_monitor_snapshot_for_success_and_failure(monkeypatch, tmp_path, status):
+    metrics_path = tmp_path / "monitor.json"
+    monkeypatch.setenv("GATE_MONITOR_METRICS_PATH", str(metrics_path))
+    count, public, _ = run_pipeline_fixture(monkeypatch, tmp_path, [status])
+    metrics = extract_metrics(metrics_path)
+    assert metrics["submitted"] == count
+    if status == 200:
+        assert metrics["published"] > 0
+        assert (public / "nodes.txt").exists()
+    else:
+        assert metrics["published"] == 0
+        assert metrics["success"] == 0
+        assert not public.exists()
+    assert "127.0.0.1" not in metrics_path.read_text(encoding="utf-8")
 
 
 def test_template_failure_does_not_overwrite_existing_output(tmp_path):

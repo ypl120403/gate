@@ -41,6 +41,7 @@ from urllib3.exceptions import ReadTimeoutError
 from urllib3.util.retry import Retry
 
 from gate_history import load_history, record_history, stability_score
+from gate_monitor import save_run_metrics
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -1347,6 +1348,12 @@ def write_outputs(data: dict[str, Any], cfg: Config, nodes_text: str) -> tuple[s
 
 
 def write_step_summary(data: dict[str, Any], nodes_count: int | None, cfg: Config, reason: str = "") -> None:
+    monitor_path = os.environ.get("GATE_MONITOR_METRICS_PATH", "").strip()
+    if monitor_path:
+        try:
+            save_run_metrics(Path(monitor_path), data, nodes_count)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log("MONITOR", f"聚合监控统计保存失败（{type(exc).__name__}）")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
     if not summary_path:
         return

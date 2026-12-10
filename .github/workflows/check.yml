@@ -72,6 +72,8 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.config_only && inputs.reuse_run_id == '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      metrics: ${{ steps.monitor_metrics.outputs.metrics }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -108,7 +110,14 @@ jobs:
         env:
           # 只传 host；vpngate.py 会补全成 https://<host>/check?sstp=vpn:vpn@，并兼容误填 https:// 的情况
           DOMAIN: ${{ secrets.DOMAIN }}
+          GATE_MONITOR_METRICS_PATH: .gate-monitor-metrics.json
         run: python vpngate.py
+
+      - name: Collect aggregate operation metrics (offline)
+        id: monitor_metrics
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: python gate_monitor.py metrics .gate-monitor-metrics.json
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
@@ -131,6 +140,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      metrics: ${{ steps.monitor_metrics.outputs.metrics }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -162,6 +173,11 @@ jobs:
 
       - name: Validate previous artifact offline
         run: python pages_recovery.py previous-pages/artifact.tar recovered-public
+
+      - name: Collect recovered aggregate metrics (offline)
+        id: monitor_metrics
+        continue-on-error: true
+        run: python gate_monitor.py metrics recovered-public/data.json
 
       - name: Upload recovered artifact
         uses: actions/upload-pages-artifact@v3
@@ -232,3 +248,41 @@ jobs:
         run: |
           echo "订阅地址：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.txt"
           echo "仪表盘：  https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
+
+  monitor:
+    # Runs even after check/deploy failure, but not during configuration-only or cancelled workflows.
+    needs: [check, recover, deploy]
+    if: ${{ always() && !cancelled() && (needs.check.result != 'skipped' || needs.recover.result != 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore aggregate monitoring history
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: .gate-monitor.json
+          key: gate-monitor-v1-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            gate-monitor-v1-${{ github.ref }}-
+      - name: Record outcomes and report warnings (offline)
+        env:
+          CHECK_RESULT: ${{ needs.check.result }}
+          RECOVER_RESULT: ${{ needs.recover.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          CHECK_METRICS: ${{ needs.check.outputs.metrics }}
+          RECOVER_METRICS: ${{ needs.recover.outputs.metrics }}
+        run: python gate_monitor.py record
+      - name: Save aggregate monitoring history
+        if: ${{ success() && hashFiles('.gate-monitor.json') != '' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .gate-monitor.json
+          key: gate-monitor-v1-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
