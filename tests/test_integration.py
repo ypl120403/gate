@@ -244,9 +244,10 @@ def test_443_candidates_and_history_across_runs(server, monkeypatch, tmp_path):
         data = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
         assert data["stats"]["extra_443_candidates"] == 1
         assert data["stats"]["unique_candidates"] == 2
-        assert data["stats"]["published"] == 2
+        assert data["stats"]["published"] == 1  # 同一台服务器的两个端口都通过，只发布一条
         nodes = data["countries"]["JP"]["nodes"]
         assert {node["port"] for node in nodes} == {443, 8443}
+        assert [node["port"] for node in nodes if node["published"]] == [443]  # 同分时优先 443
         assert all(node["history_checks"] == check_count for node in nodes)
         assert all(node["history_successes"] == check_count for node in nodes)
     assert (tmp_path / ".gate-history.json").exists()

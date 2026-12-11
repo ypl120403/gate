@@ -26,7 +26,7 @@ def test_unknown_quota_default_preserves_all_30_nodes():
     results = [node_result(f"unknown-{i}.invalid") for i in range(30)]
     results += [node_result(f"datacenter-{i}.invalid", "datacenter") for i in range(15)]
     data = make_data(results)
-    selected = vpngate.select_for_publish(data, make_config())
+    selected = vpngate.select_for_publish(data, make_config(max_publish_total=0))
     assert len(selected) == 40
     assert sum(node["residential"] == "unknown" for _, node in selected) == 30
     assert sum(node["residential"] == "datacenter" for _, node in selected) == 10

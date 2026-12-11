@@ -45,6 +45,8 @@ env:
   MAX_RESIDENTIAL_PER_COUNTRY: ${{ vars.MAX_RESIDENTIAL_PER_COUNTRY || '20' }}
   MAX_DATACENTER_PER_COUNTRY: ${{ vars.MAX_DATACENTER_PER_COUNTRY || '10' }}
   MAX_UNKNOWN_PER_COUNTRY: ${{ vars.MAX_UNKNOWN_PER_COUNTRY || '0' }}
+  # 订阅总行数上限：减少全量探测规模，不限制实际通信请求；0 表示不限制
+  MAX_PUBLISH_TOTAL: ${{ vars.MAX_PUBLISH_TOTAL || '30' }}
   EDGE_PRIORITY: ${{ vars.EDGE_PRIORITY || 'static' }}
   PROBE_443: ${{ vars.PROBE_443 || 'true' }}
   HISTORY_FILE: .gate-history.json

@@ -56,6 +56,7 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SCHEMA_VERSION = 1
 DEFAULT_REQUEST_BUDGET = 200
+DEFAULT_MAX_PUBLISH_TOTAL = 30
 MAX_CONCURRENCY = 32
 CONNECT_TIMEOUT = 8.0
 MAX_CONFIG_B64_LENGTH = 128 * 1024
@@ -178,7 +179,7 @@ def die(section: str, msg: str, code: int = 2) -> NoReturn:
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
-def _env_int(name: str, default: int, minimum: int = 0) -> int:
+def _env_int(name: str, default: int, minimum: int = 0, maximum: int | None = None) -> int:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
@@ -188,6 +189,8 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
         raise ConfigError(f"{name} 需要是整数，当前值：{raw!r}") from None
     if value < minimum:
         raise ConfigError(f"{name} 不能小于 {minimum}，当前值：{value}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} 不能大于 {maximum}，当前值：{value}")
     return value
 
 
@@ -437,6 +440,7 @@ class Config:
     max_datacenter_per_country: int
     group_by: str = "registered"
     max_unknown_per_country: int = 0
+    max_publish_total: int = DEFAULT_MAX_PUBLISH_TOTAL
     edge_priority: str = "static"
     probe_443: bool = True
     history_file: str = ""
@@ -503,6 +507,7 @@ class Config:
             max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 10),
             group_by=group_by,
             max_unknown_per_country=_env_int("MAX_UNKNOWN_PER_COUNTRY", 0),
+            max_publish_total=_env_int("MAX_PUBLISH_TOTAL", DEFAULT_MAX_PUBLISH_TOTAL, maximum=1000),
             edge_priority=edge_priority,
             probe_443=raw_probe in ("true", "1"),
             history_file=history_file,
@@ -1178,6 +1183,7 @@ def publish_sort_key(node: dict[str, Any]) -> tuple:
         -stability_score(node),
         node.get("latency_ms") is None,
         node.get("latency_ms") or 0,
+        node.get("port") != 443,
         str(node.get("host") or ""),
         int(node.get("port") or 0),
     )
@@ -1242,9 +1248,16 @@ def build_outputs(
 
 
 def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dict[str, Any]]]:
-    """以三类独立配额发布节点；同一链接只占用一次配额。"""
+    """挑出要写进 nodes.txt 的节点。
+
+    - 住宅 / 机房 / 未知三类各有独立的每国配额；0 表示不限制
+    - 按规范化主机名去重：先在全局按既有排序规则确定每个主机的唯一候选，
+      再应用分组配额；不因分组遍历顺序而选中较差的重复项
+    - MAX_PUBLISH_TOTAL > 0 时，再按既有全局顺序截取前 N 个。
+      此上限仅控制发布行数，不限制实际使用时的新连接数量
+    """
     selected: list[tuple[str, dict[str, Any]]] = []
-    seen_links: set[str] = set()
+    seen_hosts: set[str] = set()
     limits = {
         "residential": cfg.max_residential_per_country,
         "datacenter": cfg.max_datacenter_per_country,
@@ -1254,22 +1267,47 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
         data["countries"].items(),
         key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
     )
+    best_by_host: dict[str, tuple[str, dict[str, Any]]] = {}
+    for code, group in ordered:
+        for node in group["nodes"]:
+            host_key = str(node.get("host") or "").lower()
+            previous = best_by_host.get(host_key)
+            if previous is None or (publish_sort_key(node), code) < (publish_sort_key(previous[1]), previous[0]):
+                best_by_host[host_key] = (code, node)
     for code, group in ordered:
         counters: Counter[str] = Counter()
         for node in sorted(group["nodes"], key=publish_sort_key):
             kind = node.get("residential")
             if kind not in limits:
                 kind = "unknown"
+            host_key = str(node.get("host") or "").lower()
+            if host_key in seen_hosts:
+                continue
+            winning_code, winning_node = best_by_host[host_key]
+            if winning_code != code or winning_node is not node:
+                continue
             limit = limits[kind]
             if limit and counters[kind] >= limit:
                 continue
-            link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
-            if link in seen_links:
-                continue
-            seen_links.add(link)
+            seen_hosts.add(host_key)
             counters[kind] += 1
             selected.append((code, node))
+
+    cap = cfg.max_publish_total
+    if cap > 0 and len(selected) > cap:
+        best = sorted(range(len(selected)), key=lambda i: publish_sort_key(selected[i][1]))[:cap]
+        keep = set(best)
+        selected = [item for i, item in enumerate(selected) if i in keep]
     return selected
+
+
+FREE_DAILY_REQUESTS = 100_000  # Cloudflare Workers 免费版的日请求额度（以 Cloudflare 当前说明为准）
+TEST_INTERVALS_MIN = (5, 10, 30)
+
+
+def estimate_client_load(lines: int) -> dict[int, int]:
+    """单客户端、每条记录每次探测恰好一次请求时的情景估算，不是计费预测。"""
+    return {minutes: lines * (1440 // minutes) for minutes in TEST_INTERVALS_MIN}
 
 
 def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -> str:
@@ -1374,6 +1412,15 @@ def write_step_summary(data: dict[str, Any], nodes_count: int | None, cfg: Confi
         f"| 国家/地区 | {stats['countries']} |\n",
         f"| 住宅 / 机房 / 未知 | {stats['residential_est']} / {stats['datacenter_est']} / {stats['unknown_est']} |\n",
         f"| 发布节点行数 | {nodes_count if nodes_count is not None else '未发布'} |\n",
+        *(
+            [
+                "| 客户端自动测速估算（5 / 10 / 30 分钟间隔，次/天）| "
+                + " / ".join(f"{v:,}" for v in estimate_client_load(nodes_count).values())
+                + " |\n"
+            ]
+            if nodes_count
+            else []
+        ),
         f"| 用时 | {data['duration_s']}s |\n",
         f"| 数据源 | {data['source']} |\n",
     ]
@@ -1414,6 +1461,7 @@ def main(*, check_config: bool = False) -> None:
             die("配置", "缺少仪表盘模板 web/index.html")
         limit = f"{cfg.effective_request_limit} 次"
         log("配置自检", f"检测地址格式通过；实际运行时每轮最多送检：{limit}。")
+        log("配置自检", f"MAX_PUBLISH_TOTAL={cfg.max_publish_total}（0 表示不限量）。")
         log("配置自检", "本次检测请求 0 次。服务连通性和 Secret 指向的实际服务需在线确认。")
         return
 
@@ -1521,6 +1569,15 @@ def main(*, check_config: bool = False) -> None:
         f"节点漏斗: 原始 {raw_count} → SSTP {sstp_count} + 443 候选 {extra_443} → 去重 {deduped_count} → 送检 {len(unique_nodes)}"
         f" → 成功 {len(success)} → 发布 {nodes_count}",
     )
+    load = estimate_client_load(nodes_count)
+    log(
+        "RESULT",
+        f"订阅 {nodes_count} 条。假设单客户端每条记录每次探测恰好一次请求，仅测速每天约 {load[5]:,} 次（5 分钟间隔）/ "
+        f"{load[10]:,} 次（10 分钟）/ {load[30]:,} 次（30 分钟）请求，不含实际浏览产生的连接；"
+        f"Workers 免费版额度约每天 {FREE_DAILY_REQUESTS:,} 次。",
+    )
+    if load[5] > FREE_DAILY_REQUESTS * 0.3:
+        log("RESULT", "[提示] 订阅条数偏多：建议设置 MAX_PUBLISH_TOTAL（如 20–30），并在客户端关闭整份订阅的自动测速。")
 
     data_path, html_path, nodes_path = write_outputs(data, cfg, nodes_text)
     if cfg.history_file:
