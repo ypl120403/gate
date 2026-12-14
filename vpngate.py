@@ -55,6 +55,19 @@ for _stream in (sys.stdout, sys.stderr):
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SCHEMA_VERSION = 1
+
+
+def build_info():
+    sha = os.getenv("GITHUB_SHA", "")
+    run = os.getenv("GITHUB_RUN_ID", "")
+    return {
+        "version": "1.2.7",
+        "commit": sha[:12] if re.fullmatch("[0-9a-f]{40}", sha) else "",
+        "run_id": run if re.fullmatch("[0-9]{1,20}", run) else "",
+    }
+
+
+
 DEFAULT_REQUEST_BUDGET = 200
 DEFAULT_MAX_PUBLISH_TOTAL = 30
 MAX_CONCURRENCY = 32
@@ -1238,6 +1251,7 @@ def build_outputs(
     }
     return {
         "schema_version": SCHEMA_VERSION,
+        "build": build_info(),
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "source": source,
         "group_by": group_by,

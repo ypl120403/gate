@@ -233,7 +233,7 @@
           ['未提交', s.not_submitted != null ? s.not_submitted : '—'],
           ['单轮预算', s.request_budget != null ? s.request_budget : '—'],
           ['未成功（含未检测）', s.failed != null ? s.failed : 0],
-          ['超时未完成', s.timed_out != null ? s.timed_out : '—'],
+          ['本轮截止时未完成', s.timed_out != null ? s.timed_out : '—'],
           ['耗时', (d.duration_s != null ? d.duration_s : '?') + 's']
         ];
         document.getElementById('stats').innerHTML = items.map(function (it) {
@@ -242,9 +242,15 @@
         document.getElementById('meta').textContent =
           '最后更新：' + (d.generated_at || '未知') +
           '｜数据源：' + (d.source || '未知');
+        var b = d.build || {};
+        document.getElementById('meta').textContent += '｜产物版本：' + (b.version || '旧产物未记录') +
+          (b.commit ? ' · ' + b.commit : '') + (b.run_id ? ' · Run ' + b.run_id : '');
         var reasons = s.fail_reasons || {};
         var reasonItems = Object.keys(reasons).map(function (key) { return key + ' × ' + reasons[key]; });
-        document.getElementById('diagnostics').textContent = '最近成功发布轮次的异常统计：' +
+        document.getElementById('diagnostics').textContent = '服务端检测成功不代表客户端可用。客户端可用率未采集。' +
+          (Number.isInteger(s.success) && Number.isInteger(s.published) && s.success >= s.published ?
+            '检测成功但未发布：' + (s.success - s.published) + '。' : '') +
+          '最近成功发布轮次的异常统计：' +
           (reasonItems.length ? reasonItems.join('；') : '无已记录异常') +
           '。未发布轮次请查看 GitHub Actions 日志与摘要。';
         renderFreshness();
