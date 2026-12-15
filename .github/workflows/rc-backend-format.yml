@@ -1,0 +1,101 @@
+name: Gate backend-format checkpoint roundtrip
+on:
+  push:
+    branches: [validation/v1.2.8-cloud-preflight]
+    paths: ['validation-fixtures/backend-checkpoint.json', '.github/workflows/rc-backend-format.yml']
+permissions:
+  contents: read
+jobs:
+  stage:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/v1.2.8-cloud-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Import exact synthetic backend-produced Git bundle and transfer
+        env:
+          STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+        shell: python
+        run: |
+          import base64
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
+          from gate_checkpoint_transport import Transfer, URL
+          fixture = json.loads(Path("validation-fixtures/backend-checkpoint.json").read_text())
+          raw = base64.b64decode(fixture["bundle_b64"], validate=True)
+          assert fixture["synthetic"] is True
+          assert hashlib.sha256(raw).hexdigest() == fixture["bundle_sha256"]
+          commit = fixture["commit"]
+          with tempfile.TemporaryDirectory() as d:
+              root = Path(d)
+              repo = root / "source.git"
+              bundle = root / "fixture.bundle"
+              bundle.write_bytes(raw)
+              subprocess.run(["git","init","--bare",str(repo)],check=True,capture_output=True)
+              repo.chmod(0o700)
+              env = dict(os.environ, GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
+              subprocess.run(["git","--git-dir="+str(repo),"fetch","--no-tags",str(bundle),"refs/heads/checkpoints/"+commit],env=env,check=True,capture_output=True)
+              actual = subprocess.run(["git","--git-dir="+str(repo),"rev-parse","FETCH_HEAD"],check=True,capture_output=True).stdout.decode().strip()
+              assert actual == commit
+              t = Transfer(repo, URL, token=os.environ["STATE_TOKEN"])
+              assert t.put(commit) == commit
+              print("PASS: original backend-generated synthetic checkpoint commit transferred")
+  verify:
+    needs: stage
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify all original checkpoint blobs and database integrity
+        env:
+          STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import sqlite3
+          import subprocess
+          import sys
+          import tempfile
+          sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
+          from gate_checkpoint_transport import Transfer, URL
+          fixture = json.loads(Path("validation-fixtures/backend-checkpoint.json").read_text())
+          commit = fixture["commit"]
+          expected = {"data.json","index.html","manifest.json","nodes.txt","observations.sqlite"}
+          assert fixture["synthetic"] is True and set(fixture["files"]) == expected
+          with tempfile.TemporaryDirectory() as d:
+              root = Path(d)
+              repo = root / "fresh.git"
+              subprocess.run(["git","init","--bare",str(repo)],check=True,capture_output=True)
+              repo.chmod(0o700)
+              t = Transfer(repo, URL, token=os.environ["STATE_TOKEN"])
+              assert t.get(commit) == commit
+              names = set(t.git("ls-tree","--name-only",commit).decode().splitlines())
+              assert names == expected
+              files = {}
+              for name in sorted(names):
+                  data = t.git("show",commit+":"+name)
+                  assert len(data) == fixture["files"][name]["size"]
+                  assert hashlib.sha256(data).hexdigest() == fixture["files"][name]["sha256"]
+                  files[name] = data
+              m = json.loads(files["manifest.json"])
+              assert m["version"] == 1 and m["linked"] is True
+              assert m["files"] == {n: hashlib.sha256(files[n]).hexdigest() for n in expected - {"manifest.json"}}
+              db = root / "observations.sqlite"
+              db.write_bytes(files["observations.sqlite"])
+              with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True) as c:
+                  assert c.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+              print("PASS: exact five backend checkpoint blobs, manifest binding and SQLite integrity")
+              print("Synthetic fixture only; not a full cloud business run.")
