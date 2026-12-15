@@ -1,0 +1,100 @@
+name: Gate isolated binary checkpoint transfer
+on:
+  push:
+    branches: [validation/v1.2.8-cloud-preflight]
+    paths: ['gate_checkpoint_transport.py', '.github/workflows/rc-checkpoint-binary.yml']
+permissions:
+  contents: read
+jobs:
+  stage:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/v1.2.8-cloud-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      commit: ${{ steps.stage.outputs.commit }}
+      digest: ${{ steps.stage.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check exact locally tested transport source
+        run: echo '1218dd9082149dae91ccc54089f08bb842733a8f1f62fcea4cdf3b16f565be7f  gate_checkpoint_transport.py' | sha256sum -c -
+      - id: stage
+        name: Store synthetic binary checkpoint preserving original commit
+        env:
+          STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+        shell: python
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path
+          import sqlite3
+          import subprocess
+          import tempfile
+          from gate_checkpoint_transport import Transfer, URL
+          with tempfile.TemporaryDirectory() as d:
+              root = Path(d)
+              repo = root / "source.git"
+              subprocess.run(["git", "init", "--bare", str(repo)], check=True, capture_output=True)
+              repo.chmod(0o700)
+              db = root / "fixture.sqlite"
+              with sqlite3.connect(db) as c:
+                  c.execute("CREATE TABLE fixture (v TEXT)")
+                  c.execute("INSERT INTO fixture VALUES (?)", ("synthetic",))
+              data = db.read_bytes()
+              def git(*args, data=None):
+                  return subprocess.run(["git", "--git-dir="+str(repo), "-c", "user.name=fixture", "-c",
+                                         "user.email=fixture@example.invalid", *args], input=data,
+                                         capture_output=True, check=True).stdout.strip()
+              blob = git("hash-object", "-w", "--stdin", data=data)
+              tree = git("mktree", data=b"100644 blob "+blob+b"\tfixture.sqlite\n")
+              commit = git("commit-tree", tree.decode(), data=b"synthetic checkpoint\n").decode()
+              t = Transfer(repo, URL, token=os.environ["STATE_TOKEN"])
+              if t.put(commit) != commit or t.put(commit) != commit:
+                  raise SystemExit("checkpoint put mismatch")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("commit="+commit+"\n")
+                  f.write("digest="+hashlib.sha256(data).hexdigest()+"\n")
+              print("PASS: binary checkpoint committed and exact ref read back")
+  verify:
+    needs: stage
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Recover byte-exact binary checkpoint on independent runner
+        env:
+          STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+          EXPECTED_COMMIT: ${{ needs.stage.outputs.commit }}
+          EXPECTED_DIGEST: ${{ needs.stage.outputs.digest }}
+        shell: python
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path
+          import sqlite3
+          import subprocess
+          import tempfile
+          from gate_checkpoint_transport import Transfer, URL
+          with tempfile.TemporaryDirectory() as d:
+              root = Path(d)
+              repo = root / "fresh.git"
+              subprocess.run(["git", "init", "--bare", str(repo)], check=True, capture_output=True)
+              repo.chmod(0o700)
+              t = Transfer(repo, URL, token=os.environ["STATE_TOKEN"])
+              commit = os.environ["EXPECTED_COMMIT"]
+              if t.get(commit) != commit:
+                  raise SystemExit("checkpoint commit mismatch")
+              data = t.git("show", commit+":fixture.sqlite")
+              if hashlib.sha256(data).hexdigest() != os.environ["EXPECTED_DIGEST"]:
+                  raise SystemExit("checkpoint byte mismatch")
+              db = root / "recovered.sqlite"
+              db.write_bytes(data)
+              with sqlite3.connect(db) as c:
+                  if c.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                      raise SystemExit("database integrity failed")
+                  if c.execute("SELECT v FROM fixture").fetchall() != [("synthetic",)]:
+                      raise SystemExit("database data mismatch")
+              print("PASS: exact Git commit, SHA-256 and SQLite integrity verified")
