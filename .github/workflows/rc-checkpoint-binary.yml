@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check exact locally tested transport source
-        run: echo '1218dd9082149dae91ccc54089f08bb842733a8f1f62fcea4cdf3b16f565be7f  gate_checkpoint_transport.py' | sha256sum -c -
+        run: echo 'd2dcaafe9641ca6b0116587668e9da5d71e64e6d90b147f0cf9355ac882a0a96  gate_checkpoint_transport.py' | sha256sum -c -
       - id: stage
         name: Store synthetic binary checkpoint preserving original commit
         env:
@@ -31,6 +31,8 @@ jobs:
           import sqlite3
           import subprocess
           import tempfile
+          import sys
+          sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
           from gate_checkpoint_transport import Transfer, URL
           with tempfile.TemporaryDirectory() as d:
               root = Path(d)
@@ -77,6 +79,8 @@ jobs:
           import sqlite3
           import subprocess
           import tempfile
+          import sys
+          sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
           from gate_checkpoint_transport import Transfer, URL
           with tempfile.TemporaryDirectory() as d:
               root = Path(d)

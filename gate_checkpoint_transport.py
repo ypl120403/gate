@@ -1,9 +1,9 @@
 """Isolated checkpoint Git transfer. Only synthetic validation refs are supported."""
 import base64
 import os
-from pathlib import Path
 import re
 import subprocess
+from pathlib import Path
 
 SHA = re.compile(r'[0-9a-f]{40}')
 REF = re.compile(r'refs/heads/validation/checkpoints/[0-9]+-[0-9]+/[0-9a-f]{40}')
