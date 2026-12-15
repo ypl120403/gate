@@ -2,7 +2,6 @@ name: Gate round 4 read-only operations preflight
 on:
   push:
     branches: [validation/round4-ops-readonly]
-    paths: ['.github/workflows/round4-ops.yml', 'round4_cloud_preflight.py']
 permissions:
   contents: read
   actions: read
