@@ -31,6 +31,12 @@ def _valid_history(records: dict[str, Any], now: float) -> History:
         ):
             continue
         valid[key] = {"last_seen": seen, "outcomes": outcomes[-WINDOW:]}
+        failure_at = record.get("last_failure_at")
+        if type(failure_at) in (int, float) and now - RETENTION_SECONDS <= failure_at <= seen:
+            valid[key]["last_failure_at"] = failure_at
+        if (isinstance(record.get("scope"), str) and len(record["scope"]) == 64
+                and isinstance(record.get("source_ip"), str) and len(record["source_ip"]) <= 45):
+            valid[key].update(scope=record["scope"], source_ip=record["source_ip"])
     return dict(sorted(valid.items(), key=lambda item: item[1]["last_seen"], reverse=True)[:MAX_RECORDS])
 
 
@@ -51,7 +57,7 @@ def load_history(path: str) -> History:
     return _valid_history(data["nodes"], time.time())
 
 
-def record_history(history: History, results: list[dict[str, Any]], now: float | None = None) -> History:
+def record_history(history: History, results: list[dict[str, Any]], now: float | None = None, *, scope: str | None = None) -> History:
     """Add conclusive checks only; provider errors and deadline stubs do not alter stability."""
     now = time.time() if now is None else now
     updated = _valid_history(history, now)
@@ -70,9 +76,21 @@ def record_history(history: History, results: list[dict[str, Any]], now: float |
         if key in recorded:
             continue
         recorded.add(key)
-        previous = updated.get(key, {}).get("outcomes", [])
+        prior = updated.get(key, {})
+        if scope is not None and (prior.get("scope") != scope or prior.get("source_ip") != result.get("ip", "")):
+            prior = {}
+        previous = prior.get("outcomes", [])
         outcomes = (previous + [success])[-WINDOW:]
         updated[key] = {"last_seen": now, "outcomes": outcomes}
+        if not success:
+            updated[key]["last_failure_at"] = now
+        elif prior.get("last_failure_at") is not None:
+            updated[key]["last_failure_at"] = prior["last_failure_at"]
+        elif False in previous:
+            # Legacy records lack a failure timestamp; assume last observation conservatively.
+            updated[key]["last_failure_at"] = prior["last_seen"]
+        if scope is not None:
+            updated[key].update(scope=scope, source_ip=result.get("ip", ""))
         result["history_checks"] = len(outcomes)
         result["history_successes"] = sum(outcomes)
     return _valid_history(updated, now)

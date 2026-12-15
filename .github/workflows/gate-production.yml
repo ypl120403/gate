@@ -1,0 +1,107 @@
+# Candidate production workflow. It is OFF unless an operator explicitly enables it.
+name: Gate guarded production candidate
+on:
+  schedule:
+    - cron: '47 * * * *'
+  workflow_dispatch:
+    inputs:
+      config_only:
+        description: '仅配置检查，不检测或发布'
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: gate-production-exclusive
+  cancel-in-progress: false
+env:
+  MAX_PUBLISH_TOTAL: ${{ vars.MAX_PUBLISH_TOTAL || '30' }}
+  CHECK_REQUEST_BUDGET: '40'
+  GATE_DAILY_REQUEST_LIMIT: '1000'
+  GATE_CLOUD_BUDGET: 'true'
+  GATE_CLOUD_REPOSITORY: ypl120403/gate
+  GATE_BUDGET_BACKEND: git
+  GATE_INIT_BUDGET: 'false'
+  GATE_INCREMENTAL: 'true'
+  GATE_PACE_MINUTES: '60'
+  CHECK_BACKEND: ${{ vars.CHECK_BACKEND || 'legacy' }}
+  GATE_PRODUCTION_ENABLED: ${{ vars.GATE_PRODUCTION_ENABLED }}
+  GATE_CLOUD_RULES_VERIFIED: ${{ vars.GATE_CLOUD_RULES_VERIFIED }}
+  GATE_WRITERS_ISOLATED: ${{ vars.GATE_WRITERS_ISOLATED }}
+  GATE_CLOUD_ANCHOR: ${{ vars.GATE_CLOUD_ANCHOR }}
+  GATE_PIN_ANCHOR: ${{ vars.GATE_PIN_ANCHOR }}
+  GATE_INIT_STATE: ${{ vars.GATE_INIT_STATE || 'false' }}
+  GATE_EVIDENCE_POLICY: ${{ vars.GATE_EVIDENCE_POLICY }}
+jobs:
+  preview:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.config_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Validate configuration only
+        env:
+          DOMAIN: ${{ secrets.DOMAIN }}
+          EDGETUNNEL_PASSWORD: ${{ secrets.EDGETUNNEL_PASSWORD }}
+        run: python vpngate.py --check-config
+  check:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/main' && vars.GATE_PRODUCTION_ENABLED == 'true' && (github.event_name == 'schedule' || !inputs.config_only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      publish: ${{ steps.tx.outputs.publish }}
+      pin: ${{ steps.tx.outputs.pin }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Verify authorities, perform bounded transaction
+        id: tx
+        env:
+          DOMAIN: ${{ secrets.DOMAIN }}
+          EDGETUNNEL_PASSWORD: ${{ secrets.EDGETUNNEL_PASSWORD }}
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+        run: python gate_production.py --output staged-public
+      - name: Upload artifact
+        if: steps.tx.outputs.publish == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: staged-public
+  deploy:
+    needs: check
+    if: needs.check.result == 'success' && needs.check.outputs.publish == 'true' && vars.GATE_PRODUCTION_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Reject stale publication before deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_PIN: ${{ needs.check.outputs.pin }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_PIN" =~ ^[0-9a-f]{40}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/gate-state-pin-v1" --jq .object.sha)" = "$EXPECTED_PIN"
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

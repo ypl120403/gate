@@ -46,8 +46,13 @@ def sanitize_metrics(data: dict) -> dict:
     fields = {key: data.get(key) for key in COUNTS}
     if any(type(count) is not int or not 0 <= count <= 1_000_000 for count in fields.values()):
         raise ValueError("Invalid count")
-    if not 0 <= fields["published"] <= fields["success"] <= fields["submitted"]:
+    retained = data.get("pool_published_retained", 0)
+    if type(retained) is not int or not 0 <= retained <= fields["published"]:
+        raise ValueError("Invalid historical publication count")
+    if not 0 <= fields["published"] - retained <= fields["success"] <= fields["submitted"]:
         raise ValueError("Inconsistent counts")
+    if "pool_published_retained" in data:
+        fields["pool_published_retained"] = retained
     if fields["worker_errors"] > fields["submitted"] + fields["not_submitted"] - fields["success"]:
         raise ValueError("Inconsistent error counts")
     return {"generated_at": generated_at, **fields}
@@ -57,7 +62,10 @@ def extract_metrics(path: Path) -> dict:
     data = read_bounded_json(path, MAX_DATA_BYTES)
     if not isinstance(data, dict) or not isinstance(data.get("stats"), dict):
         raise ValueError("Invalid Gate output")
-    return sanitize_metrics({**{key: data["stats"].get(key) for key in COUNTS}, "generated_at": data.get("generated_at")})
+    counts = {key: data["stats"].get(key) for key in COUNTS}
+    if "pool_published_retained" in data["stats"]:
+        counts["pool_published_retained"] = data["stats"]["pool_published_retained"]
+    return sanitize_metrics({**counts, "generated_at": data.get("generated_at")})
 
 
 def write_json_atomic(path: Path, data: dict) -> None:
@@ -72,6 +80,8 @@ def write_json_atomic(path: Path, data: dict) -> None:
 def save_run_metrics(path: Path, data: dict, generated_rows: int | None) -> None:
     counts = {key: data["stats"].get(key) for key in COUNTS}
     counts["published"] = generated_rows if generated_rows is not None else 0
+    if "pool_published_retained" in data["stats"]:
+        counts["pool_published_retained"] = data["stats"]["pool_published_retained"] if generated_rows is not None else 0
     metrics = sanitize_metrics({"generated_at": data["generated_at"], **counts})
     generated_at = metrics.pop("generated_at")
     write_json_atomic(path, {"generated_at": generated_at, "stats": metrics})

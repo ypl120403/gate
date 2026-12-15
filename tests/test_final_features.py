@@ -177,13 +177,16 @@ def test_submission_error_is_recorded_and_pool_is_cleaned(monkeypatch):
     assert closed == [{"wait": False, "cancel_futures": True}]
 
 
-def test_workflow_has_schedule_and_history_cache():
-    workflow = (Path(vpngate.REPO_DIR) / ".github/workflows/check.yml").read_text(encoding="utf-8")
+def test_production_workflow_has_schedule_and_durable_state_gate():
+    root = Path(vpngate.REPO_DIR) / ".github/workflows"
+    workflow = (root / "gate-production.yml").read_text(encoding="utf-8")
+    retired = (root / "check.yml").read_text(encoding="utf-8")
     assert "cron: '47 * * * *'" in workflow
-    assert "actions/cache/restore@v4" in workflow
-    assert "actions/cache/save@v4" in workflow
-    assert "MAX_UNKNOWN_PER_COUNTRY:" in workflow
-    assert workflow.index("Upload artifact") < workflow.index("Save recent detection history")
-    assert workflow.index("Save recent detection history") < workflow.index("Deploy to GitHub Pages")
-    assert "needs: [check, recover]" in workflow
-    assert "inputs.reuse_run_id == ''" in workflow
+    assert "vars.GATE_PRODUCTION_ENABLED == 'true'" in workflow
+    assert "GATE_CLOUD_BUDGET: 'true'" in workflow
+    assert "GATE_INIT_BUDGET: 'false'" in workflow
+    assert "gate_production.py --output staged-public" in workflow
+    assert "needs: check" in workflow
+    assert workflow.index("Verify authorities, perform bounded transaction") < workflow.index("Upload artifact")
+    assert workflow.index("Reject stale publication before deployment") < workflow.index("Deploy to GitHub Pages")
+    assert 'schedule:' not in retired and 'vpngate.py' not in retired

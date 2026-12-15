@@ -223,6 +223,7 @@
         var items = [
           ['检测成功', s.success != null ? s.success : 0],
           ['实际发布', s.published != null ? s.published : '—'],
+          ['发布中历史保留（非本轮成功）', s.pool_published_retained != null ? s.pool_published_retained : '—'],
           ['国家/地区', s.countries != null ? s.countries : 0],
           ['住宅出口（估计）', s.residential_est != null ? s.residential_est : 0],
           ['机房出口（估计）', s.datacenter_est != null ? s.datacenter_est : 0],
@@ -323,6 +324,7 @@
               (n.published === true ? '<span class="pill">已入订阅</span>' :
                 (n.published === false ? '<span class="pill">未入订阅</span>' : '')) +
               '<span class="muted">Worker ' + latency + '</span>' +
+              (n.pool_origin === 'retained' ? '<span class="pill">历史保留，未确认当前可用</span>' : '') +
               (n.checked_at ? '<span class="muted">检测于 ' + esc(n.checked_at) + '</span>' : '') +
               (n.history_checks != null ? '<span class="muted">近期 ' + esc(n.history_successes) + '/' + esc(n.history_checks) + '</span>' : '') +
               (exitCountry ? '<span class="muted">出口 ' + exitCountry + '</span>' : '') +

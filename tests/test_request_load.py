@@ -95,7 +95,7 @@ def test_max_publish_total_config(monkeypatch):
 
 
 def test_workflow_defaults_to_a_bounded_subscription():
-    workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "check.yml"
+    workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "gate-production.yml"
     text = workflow.read_text(encoding="utf-8")
     assert "MAX_PUBLISH_TOTAL: ${{ vars.MAX_PUBLISH_TOTAL || '30' }}" in text
 

@@ -1,0 +1,76 @@
+# Reference only. Install as .github/workflows/gate-round2-synthetic.yml
+# on a dedicated validation branch after the exact candidate sources are available.
+name: Gate round 2 isolated synthetic acceptance
+on:
+  push:
+    branches: [validation/round2-full-candidate]
+    paths: ['.github/workflows/gate-round2-synthetic.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: gate-round2-synthetic-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  stage:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/round2-full-candidate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      sha256: ${{ steps.stage.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - name: Generate synthetic checkpoint on runner 1
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          python acceptance/cloud_round1.py 1 fixture.zip --run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > stage1.json
+          echo "sha256=$(sha256sum fixture.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-checkpoint-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            fixture.zip
+            stage1.json
+          if-no-files-found: error
+          retention-days: 1
+  verify:
+    needs: stage
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/round2-full-candidate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: synthetic-checkpoint-${{ github.run_id }}-${{ github.run_attempt }}
+          path: handoff
+      - name: Verify on independent runner 2
+        env:
+          EXPECTED_SHA: ${{ needs.stage.outputs.sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python acceptance/cloud_round1.py 2 handoff/fixture.zip --run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --sha256 "$EXPECTED_SHA" > stage2.json
+          python acceptance/run_parallel.py regression-evidence
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            stage2.json
+            regression-evidence/
+          if-no-files-found: error
+          retention-days: 3
