@@ -1,0 +1,129 @@
+name: Gate final candidate cloud acceptance
+on:
+  push:
+    branches: [validation/round5-final-candidate]
+permissions:
+  contents: read
+concurrency:
+  group: gate-round5-final-validation
+  cancel-in-progress: false
+jobs:
+  regression:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/round5-final-candidate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify exact reviewed source
+        run: |
+          echo '12d660ce02be775e774f493f4303a51bfb94cfbdc43fbfbb189c5d0abb07971d  candidate.zip' | sha256sum -c
+          unzip -q candidate.zip -d candidate
+          python -m pip install -r candidate/requirements.txt -r candidate/requirements-dev.txt
+      - name: Full offline regression partition
+        working-directory: candidate
+        env:
+          PART: ${{ matrix.part }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t cases < <(python -c 'import os; from pathlib import Path; print(*map(str, sorted(Path("tests").glob("test_*.py"))[int(os.environ["PART"])::4]), sep="\n")')
+          test "${#cases[@]}" -gt 0
+          python acceptance/isolated_test.py "${cases[@]}" | tee ../regression-${PART}.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regression-${{ matrix.part }}
+          path: regression-${{ matrix.part }}.log
+          retention-days: 1
+  stage:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/round5-final-candidate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    outputs:
+      anchor: ${{ steps.tx.outputs.anchor }}
+      pin: ${{ steps.tx.outputs.pin }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify exact reviewed source
+        run: |
+          echo '12d660ce02be775e774f493f4303a51bfb94cfbdc43fbfbb189c5d0abb07971d  candidate.zip' | sha256sum -c
+          unzip -q candidate.zip -d candidate
+          python -m pip install -r candidate/requirements.txt -r candidate/requirements-dev.txt
+      - id: tx
+        name: Real private repository and isolated public pin - synthetic data only
+        working-directory: candidate
+        env:
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+        run: python acceptance/cloud_round5.py 1
+  verify:
+    needs: stage
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify exact reviewed source
+        run: |
+          echo '12d660ce02be775e774f493f4303a51bfb94cfbdc43fbfbb189c5d0abb07971d  candidate.zip' | sha256sum -c
+          unzip -q candidate.zip -d candidate
+          python -m pip install -r candidate/requirements.txt -r candidate/requirements-dev.txt
+      - name: Independently restore real remote synthetic checkpoint
+        working-directory: candidate
+        env:
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+          ANCHOR: ${{ needs.stage.outputs.anchor }}
+          PRIOR: ${{ needs.stage.outputs.pin }}
+        run: python acceptance/cloud_round5.py 2 --anchor "$ANCHOR" --prior "$PRIOR"
+  preflight:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/round5-final-candidate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify exact reviewed source
+        run: |
+          echo '12d660ce02be775e774f493f4303a51bfb94cfbdc43fbfbb189c5d0abb07971d  candidate.zip' | sha256sum -c
+          unzip -q candidate.zip -d candidate
+          python -m pip install -r candidate/requirements.txt -r candidate/requirements-dev.txt
+      - name: Inspect production without modifying it
+        working-directory: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python acceptance/round4_cloud_preflight.py
+          for branch in gate-budget-v1 gate-state-pin-v1; do
+            gh api "repos/$GITHUB_REPOSITORY/rules/branches/$branch" | jq -e 'type=="array" and (map(.type)|index("deletion")!=null) and (map(.type)|index("non_fast_forward")!=null)' >/dev/null
+            echo "${branch}: effective rules present"
+          done
