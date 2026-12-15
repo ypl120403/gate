@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "last": 0,
+  "cooldown": 253402300799,
+  "epoch": 0,
+  "entries": {
+    "bootstrap-hold": {
+      "at": 0,
+      "count": 1000,
+      "active": false,
+      "purpose": "legacy"
+    }
+  }
+}
