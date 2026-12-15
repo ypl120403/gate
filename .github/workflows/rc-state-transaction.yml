@@ -113,20 +113,53 @@ jobs:
           PIN_COMMIT: ${{ needs.stage.outputs.pin_commit }}
           PRIVATE_BRANCH: ${{ needs.stage.outputs.branch }}
           PRIVATE_COMMIT: ${{ needs.stage.outputs.commit }}
-        shell: bash
+        shell: python
         run: |
-          set -euo pipefail
-          [[ "$PIN_BRANCH" == "validation/synthetic-pin-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" && "$PIN_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          root="repos/$GITHUB_REPOSITORY"
-          [[ "$(gh api "$root/git/ref/heads/$PIN_BRANCH" --jq .object.sha')" == "$PIN_COMMIT" ]]
-          payload="$(gh api --method GET "$root/contents/synthetic-pin.json" -f ref="$PIN_COMMIT" --jq .content | base64 --decode)"
-          [[ "$(jq -r .schema <<< "$payload")" == 1 ]]
-          [[ "$(jq -r .synthetic <<< "$payload")" == true ]]
-          [[ "$(jq -r .generation <<< "$payload")" == 1 ]]
-          [[ "$(jq -r .writer <<< "$payload")" == A ]]
-          [[ "$(jq -r .checkpoint_ref <<< "$payload")" == "$PRIVATE_BRANCH" ]]
-          [[ "$(jq -r .checkpoint_commit <<< "$payload")" == "$PRIVATE_COMMIT" ]]
-          echo "PASS: independently verified public synthetic marker"
+          import base64
+          import json
+          import os
+          import re
+          import urllib.request
+          import urllib.parse
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def require(value):
+              if not value:
+                  raise SystemExit("Synthetic marker verification failed")
+
+          env = os.environ
+          run_id = env["GITHUB_RUN_ID"]
+          attempt = env["GITHUB_RUN_ATTEMPT"]
+          branch = env["PIN_BRANCH"]
+          commit = env["PIN_COMMIT"]
+          require(env["GITHUB_REPOSITORY"] == "ypl120403/gate")
+          require(branch == f"validation/synthetic-pin-{run_id}-{attempt}")
+          require(re.fullmatch("[0-9a-f]{40}", commit))
+          opener = urllib.request.build_opener(NoRedirect())
+
+          def read(path):
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/ypl120403/gate/" + path,
+                  headers={"Authorization": "Bearer " + env["GH_TOKEN"],
+                           "Accept": "application/vnd.github+json",
+                           "X-GitHub-Api-Version": "2022-11-28"})
+              with opener.open(req, timeout=10) as res:
+                  raw = res.read(131073)
+                  require(len(raw) <= 131072)
+                  return json.loads(raw)
+
+          ref = read("git/ref/heads/" + urllib.parse.quote(branch, safe="/"))
+          require(ref["object"]["sha"] == commit)
+          data = read("contents/synthetic-pin.json?ref=" + commit)
+          marker = json.loads(base64.b64decode(data["content"]))
+          expected = {"schema": 1, "synthetic": True, "generation": 1,
+                      "writer": "A", "checkpoint_ref": env["PRIVATE_BRANCH"],
+                      "checkpoint_commit": env["PRIVATE_COMMIT"]}
+          require(marker == expected)
+          print("PASS: independently verified public synthetic marker")
       - name: Recover synthetic state in a fresh public runner
         env:
           GH_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
