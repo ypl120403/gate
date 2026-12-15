@@ -1,0 +1,147 @@
+name: Gate round 1 full-source isolated acceptance
+on:
+  push:
+    branches: [validation/v1.2.8-cloud-preflight]
+    paths: ['gate-round1-source.zip']
+permissions:
+  contents: read
+jobs:
+  first:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/v1.2.8-cloud-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      sha256: ${{ steps.run.outputs.sha256 }}
+      fixture_id: ${{ steps.run.outputs.fixture_id }}
+      artifact_name: ${{ steps.run.outputs.artifact_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify and unpack exact reviewed source archive
+        shell: python
+        run: |
+          import hashlib
+          import pathlib
+          import stat
+          import zipfile
+          p = pathlib.Path("gate-round1-source.zip")
+          raw = p.read_bytes()
+          if len(raw) != 208069 or hashlib.sha256(raw).hexdigest() != "8e6b6c84bc5e89e2ed1091b8df06246bc727f9b47171dd8a510c912d6de3a990":
+              raise SystemExit("Source archive differs from reviewed source")
+          target = pathlib.Path("round1-source")
+          target.mkdir(mode=0o700)
+          with zipfile.ZipFile(p) as z:
+              entries = z.infolist()
+              names = [i.filename for i in entries]
+              if len(names) != 84 or len(set(names)) != 84 or sum(i.file_size for i in entries) > 5000000:
+                  raise SystemExit("Unexpected archive shape")
+              for i in entries:
+                  rel = pathlib.PurePosixPath(i.filename)
+                  if rel.is_absolute() or ".." in rel.parts or "\\" in i.filename or ":" in i.filename or i.is_dir():
+                      raise SystemExit("Unexpected archive path")
+                  if stat.S_IFMT(i.external_attr >> 16) != stat.S_IFREG or ".github" in rel.parts or ".git" in rel.parts:
+                      raise SystemExit("Non-source entry rejected")
+                  dest = target.joinpath(*rel.parts)
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(z.read(i))
+          print("PASS: exact source archive verified")
+      - name: Install test dependencies
+        run: python -m pip install requests==2.32.5 pytest==9.0.2
+      - id: run
+        name: Execute actual candidate main with synthetic responses, cycles 1 to 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir handoff
+          python round1-source/acceptance/cloud_round1.py 1 handoff/fixture.zip --run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > handoff/stage1.json
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          j = json.loads(Path("handoff/stage1.json").read_text())
+          fixture_id = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+          if j["run"] != fixture_id or j["synthetic"] is not True or j["budget"] != 3 or j["real_worker_requests"] != 0:
+              raise SystemExit("Stage 1 result mismatch")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("sha256=" + j["sha256"] + "\n")
+              f.write("fixture_id=" + fixture_id + "\n")
+              f.write("artifact_name=gate-synthetic-handoff-" + fixture_id + "\n")
+          print("PASS: three fixture cycles; independent budget 3")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.run.outputs.artifact_name }}
+          path: handoff/
+          retention-days: 1
+          if-no-files-found: error
+  second:
+    needs: first
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify and unpack exact reviewed source archive
+        shell: python
+        run: |
+          import hashlib
+          import pathlib
+          import stat
+          import zipfile
+          p = pathlib.Path("gate-round1-source.zip")
+          raw = p.read_bytes()
+          if len(raw) != 208069 or hashlib.sha256(raw).hexdigest() != "8e6b6c84bc5e89e2ed1091b8df06246bc727f9b47171dd8a510c912d6de3a990":
+              raise SystemExit("Source archive differs from reviewed source")
+          target = pathlib.Path("round1-source")
+          target.mkdir(mode=0o700)
+          with zipfile.ZipFile(p) as z:
+              entries = z.infolist()
+              names = [i.filename for i in entries]
+              if len(names) != 84 or len(set(names)) != 84 or sum(i.file_size for i in entries) > 5000000:
+                  raise SystemExit("Unexpected archive shape")
+              for i in entries:
+                  rel = pathlib.PurePosixPath(i.filename)
+                  if rel.is_absolute() or ".." in rel.parts or "\\" in i.filename or ":" in i.filename or i.is_dir():
+                      raise SystemExit("Unexpected archive path")
+                  if stat.S_IFMT(i.external_attr >> 16) != stat.S_IFREG or ".github" in rel.parts or ".git" in rel.parts:
+                      raise SystemExit("Non-source entry rejected")
+                  dest = target.joinpath(*rel.parts)
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(z.read(i))
+          print("PASS: exact source archive verified")
+      - name: Install test dependencies
+        run: python -m pip install requests==2.32.5 pytest==9.0.2
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.first.outputs.artifact_name }}
+          path: handoff
+      - name: Restore exact synthetic state and execute cycles 4 to 6
+        env:
+          EXPECTED_SHA: ${{ needs.first.outputs.sha256 }}
+          FIXTURE_ID: ${{ needs.first.outputs.fixture_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir result
+          python round1-source/acceptance/cloud_round1.py 2 handoff/fixture.zip --run "$FIXTURE_ID" --sha256 "$EXPECTED_SHA" > result/stage2.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          j = json.loads(Path("result/stage2.json").read_text())
+          if j["rounds"] != 6 or j["budget"] != 6 or j["continuous_match"] is not True or j["synthetic"] is not True or j["real_worker_requests"] != 0:
+              raise SystemExit("Stage 2 result mismatch")
+          print("PASS: six fixture cycles, preserved budget and uninterrupted baseline agreement")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-full-source-result-${{ github.run_id }}-${{ github.run_attempt }}
+          path: result/
+          retention-days: 1
+          if-no-files-found: error
