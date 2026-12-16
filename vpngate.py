@@ -1893,6 +1893,7 @@ def main(*, check_config: bool = False) -> None:
             counts = gate_member_shadow.update(journal, scope_for(cfg), publish_policy,
                 as_of=observation_stamp, results=results)
             log("JOURNAL", f"私有成员审计（不影响订阅）: {counts}")
+            log("JOURNAL", f"本轮初筛通过，待复检 {counts['pending_recheck']}；不计入长期保留池")
         except (OSError, ValueError, TypeError, sqlite3.Error):
             die("JOURNAL", "成员审计失败；预算已结算，不覆盖旧订阅")
     ratio = len(success) / len(unique_nodes) if unique_nodes else 0.0
@@ -1937,6 +1938,15 @@ def main(*, check_config: bool = False) -> None:
                 log("HISTORY", f"历史记录读取失败（{type(exc).__name__}），本轮从空历史开始")
         history = record_history(history, results, scope=scope_for(cfg) if cfg.incremental else None)
         log("HISTORY", f"保留 {len(history)} 个端点的近期检测历史")
+        if cfg.incremental:
+            # The scheduler needs this round's observations even if a later
+            # publication guard refuses the candidate. This file is private;
+            # neither a successful write nor one positive observation authorizes publication.
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(cfg.history_file)), exist_ok=True)
+                atomic_write_text(cfg.history_file, json.dumps({"version": 1, "nodes": history}, separators=(",", ":")))
+            except OSError:
+                die("HISTORY", "增量调度历史保存失败；预算已结算，不覆盖旧订阅")
 
     metadata_counts = None
     if cfg.check_backend == "edgetunnel":
@@ -2055,7 +2065,7 @@ def main(*, check_config: bool = False) -> None:
         log("RESULT", "[提示] 订阅条数偏多：建议设置 MAX_PUBLISH_TOTAL（如 20–30），并在客户端关闭整份订阅的自动测速。")
 
     data_path, html_path, nodes_path = write_outputs(data, cfg, nodes_text, **({"expected_snapshot": expected_snapshot, "expected_evidence": expected_evidence} if pool_mode else {}))
-    if cfg.history_file:
+    if cfg.history_file and not cfg.incremental:
         try:
             os.makedirs(os.path.dirname(os.path.abspath(cfg.history_file)), exist_ok=True)
             atomic_write_text(cfg.history_file, json.dumps({"version": 1, "nodes": history}, separators=(",", ":")))

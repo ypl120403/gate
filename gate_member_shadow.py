@@ -84,7 +84,8 @@ def update(journal, scope, policy, *, as_of, results):
         c.execute('UPDATE membership_shadow SET stamp=?,members=?,digest=? WHERE id=1',
                   (stamp,json.dumps(new,separators=(',',':')),_hash([context,stamp,new])))
         return {'before':len(old),'after':len(new),'retained':len(old & set(new)),
-                'added':len(set(new)-old),'removed':len(old-set(new))}
+                'added':len(set(new)-old),'removed':len(old-set(new)),
+                'pending_recheck':len(current-eligible)}
 
 
 def publication_members(journal, scope, policy, *, as_of, stamp, results, previous, linked):

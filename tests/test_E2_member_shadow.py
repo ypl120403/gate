@@ -15,10 +15,11 @@ def step(j,n,t,*rows):
 def test_first_then_admit_and_carry(journal):
     start(journal)
     a,b=row(),row('other.invalid')
-    assert step(journal,1,0,a)['after']==0
+    first=step(journal,1,0,a)
+    assert first['after']==0 and first['pending_recheck']==1
     assert step(journal,2,10,a)['after']==1
     assert step(journal,3,20,b)['after']==1
-    assert step(journal,4,30,b)==dict(before=1,after=2,retained=1,added=1,removed=0)
+    assert step(journal,4,30,b)==dict(before=1,after=2,retained=1,added=1,removed=0,pending_recheck=0)
     assert set(read(journal,A,P,as_of=30))=={subject_identity(a),subject_identity(b)}
 
 
