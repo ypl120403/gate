@@ -1,0 +1,252 @@
+# Candidate production workflow. It is OFF unless an operator explicitly enables it.
+name: Gate guarded production candidate
+on:
+  schedule:
+    - cron: '47 * * * *'
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: '管理操作。修改配置时将同时写入下列五项参数。'
+        type: choice
+        options: [status, preview, check, pause, resume, configure, restore]
+        default: status
+      minutes:
+        description: '最短自动检测间隔（分钟，30–120）'
+        type: number
+        default: 60
+      max_publish:
+        description: '最大发布数（1–1000）'
+        type: number
+        default: 30
+      min_publish:
+        description: '最低发布数（1–1000）'
+        type: number
+        default: 1
+      success_pct:
+        description: '最低 Worker 成功率（百分比）'
+        type: number
+        default: 0
+      fresh:
+        description: '允许加入本轮新通过、没有已知失败的待复检节点'
+        type: boolean
+        default: true
+      reuse_run_id:
+        description: '仅恢复时填写最近两小时内的可信发布运行 ID'
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: gate-production-exclusive
+  cancel-in-progress: false
+env:
+  MAX_PUBLISH_TOTAL: ${{ vars.MAX_PUBLISH_TOTAL || '30' }}
+  CHECK_REQUEST_BUDGET: ${{ vars.CHECK_REQUEST_BUDGET || '40' }}
+  CHECK_CONCURRENCY: ${{ vars.CHECK_CONCURRENCY || '6' }}
+  CHECK_TIMEOUT: ${{ vars.CHECK_TIMEOUT || '25' }}
+  MAX_CHECK_NODES: ${{ vars.MAX_CHECK_NODES || '0' }}
+  MAX_WORKER_ERROR_RATIO: ${{ vars.MAX_WORKER_ERROR_RATIO || '0.25' }}
+  MIN_SUCCESS_RATIO: ${{ vars.MIN_SUCCESS_RATIO || '0' }}
+  MAX_RESIDENTIAL_PER_COUNTRY: ${{ vars.MAX_RESIDENTIAL_PER_COUNTRY || '20' }}
+  MAX_DATACENTER_PER_COUNTRY: ${{ vars.MAX_DATACENTER_PER_COUNTRY || '10' }}
+  MAX_UNKNOWN_PER_COUNTRY: ${{ vars.MAX_UNKNOWN_PER_COUNTRY || '0' }}
+  EDGE_PRIORITY: ${{ vars.EDGE_PRIORITY || 'static' }}
+  GROUP_BY: ${{ vars.GROUP_BY }}
+  PROBE_443: ${{ vars.PROBE_443 || 'true' }}
+  GATE_FRESH_TIER: ${{ vars.GATE_FRESH_TIER || 'true' }}
+  GATE_MONITOR_METRICS_PATH: .gate-monitor-metrics.json
+  GATE_DAILY_REQUEST_LIMIT: '1000'
+  GATE_CLOUD_BUDGET: 'true'
+  GATE_CLOUD_REPOSITORY: ypl120403/gate
+  GATE_BUDGET_BACKEND: git
+  GATE_INIT_BUDGET: 'false'
+  GATE_INCREMENTAL: 'true'
+  GATE_PACE_MINUTES: '60'
+  CHECK_BACKEND: ${{ vars.CHECK_BACKEND || 'legacy' }}
+  GATE_PRODUCTION_ENABLED: ${{ vars.GATE_PRODUCTION_ENABLED }}
+  GATE_CLOUD_RULES_VERIFIED: ${{ vars.GATE_CLOUD_RULES_VERIFIED }}
+  GATE_WRITERS_ISOLATED: ${{ vars.GATE_WRITERS_ISOLATED }}
+  GATE_CLOUD_ANCHOR: ${{ vars.GATE_CLOUD_ANCHOR }}
+  GATE_PIN_ANCHOR: ${{ vars.GATE_PIN_ANCHOR }}
+  GATE_INIT_STATE: ${{ vars.GATE_INIT_STATE || 'false' }}
+  GATE_EVIDENCE_POLICY: ${{ vars.GATE_EVIDENCE_POLICY }}
+jobs:
+  manage:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/main' && vars.GATE_PRODUCTION_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && contains(fromJSON('["status","pause","resume","configure"]'), inputs.operation)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Apply audited operation
+        env:
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+          OPERATION: ${{ inputs.operation }}
+          SET_MINUTES: ${{ inputs.minutes }}
+          SET_MAX_PUBLISH: ${{ inputs.max_publish }}
+          SET_MIN_PUBLISH: ${{ inputs.min_publish }}
+          SET_SUCCESS_PCT: ${{ inputs.success_pct }}
+          SET_FRESH: ${{ inputs.fresh }}
+        run: python gate_ops.py
+  preview:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation == 'preview'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Validate configuration only
+        env:
+          DOMAIN: ${{ secrets.DOMAIN }}
+          EDGETUNNEL_PASSWORD: ${{ secrets.EDGETUNNEL_PASSWORD }}
+        run: python vpngate.py --check-config
+  check:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/main' && vars.GATE_PRODUCTION_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.operation == 'check' || inputs.operation == 'restore')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      publish: ${{ steps.tx.outputs.publish || steps.recover.outputs.publish }}
+      metrics: ${{ steps.metrics.outputs.metrics }}
+      pin: ${{ steps.tx.outputs.pin || steps.recover.outputs.pin }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Verify authorities, perform bounded transaction
+        if: inputs.operation != 'restore'
+        id: tx
+        env:
+          DOMAIN: ${{ secrets.DOMAIN }}
+          EDGETUNNEL_PASSWORD: ${{ secrets.EDGETUNNEL_PASSWORD }}
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+        run: python gate_production.py --output staged-public
+      - name: Check selected recovery source
+        if: inputs.operation == 'restore'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.reuse_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN_ID" =~ ^[0-9]{1,20}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .head_repository.full_name == $repo and .head_branch == "main" and
+            (.event == "schedule" or .event == "workflow_dispatch" or .event == "push") and
+            (.path == ".github/workflows/check.yml" or .path == ".github/workflows/gate-production.yml") and
+            .status == "completed" and (.conclusion == "success" or .conclusion == "failure")' >/dev/null
+      - uses: actions/download-artifact@v4
+        if: inputs.operation == 'restore'
+        with:
+          name: github-pages
+          path: previous-pages
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.reuse_run_id }}
+      - name: Recover recent verified subscription without restoring the budget
+        if: inputs.operation == 'restore'
+        id: recover
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python pages_recovery.py previous-pages/artifact.tar staged-public
+          pin=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/gate-state-pin-v1" --jq .object.sha)
+          [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+          echo "pin=$pin" >> "$GITHUB_OUTPUT"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      - name: Collect aggregate metrics
+        id: metrics
+        if: always()
+        run: |
+          if test -f staged-public/data.json; then python gate_monitor.py metrics staged-public/data.json
+          elif test -f .gate-monitor-metrics.json; then python gate_monitor.py metrics .gate-monitor-metrics.json
+          fi
+      - name: Upload artifact
+        if: steps.tx.outputs.publish == 'true' || steps.recover.outputs.publish == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: staged-public
+  deploy:
+    needs: check
+    if: needs.check.result == 'success' && needs.check.outputs.publish == 'true' && vars.GATE_PRODUCTION_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Reject stale publication before deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_PIN: ${{ needs.check.outputs.pin }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_PIN" =~ ^[0-9a-f]{40}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/gate-state-pin-v1" --jq .object.sha)" = "$EXPECTED_PIN"
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  monitor:
+    # Runs even after check/deploy failure, but not during configuration-only or cancelled workflows.
+    needs: [check, deploy]
+    if: ${{ always() && !cancelled() && needs.check.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore aggregate monitoring history
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: .gate-monitor.json
+          key: gate-monitor-v1-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            gate-monitor-v1-${{ github.ref }}-
+      - name: Record outcomes and report warnings (offline)
+        env:
+          CHECK_RESULT: ${{ inputs.operation == 'restore' && 'skipped' || needs.check.result }}
+          RECOVER_RESULT: ${{ inputs.operation == 'restore' && needs.check.result || 'skipped' }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          CHECK_METRICS: ${{ needs.check.outputs.metrics }}
+          RECOVER_METRICS: ${{ needs.check.outputs.metrics }}
+        run: python gate_monitor.py record
+      - name: Save aggregate monitoring history
+        if: ${{ success() && hashFiles('.gate-monitor.json') != '' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .gate-monitor.json
+          key: gate-monitor-v1-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}

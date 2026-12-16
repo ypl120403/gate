@@ -107,10 +107,19 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     for key, value in extra.items():
         monkeypatch.setenv(key, value)
-    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "GROUP_BY",
-                "MAX_RESIDENTIAL_PER_COUNTRY", "MAX_DATACENTER_PER_COUNTRY",
-                "MAX_UNKNOWN_PER_COUNTRY", "EDGE_PRIORITY", "PROBE_443",
-                "CHECK_REQUEST_BUDGET", "MAX_WORKER_ERROR_RATIO"):
+    for key in (
+        "DOMAIN",
+        "MAX_CHECK_NODES",
+        "MIN_SUCCESS_RATIO",
+        "GROUP_BY",
+        "MAX_RESIDENTIAL_PER_COUNTRY",
+        "MAX_DATACENTER_PER_COUNTRY",
+        "MAX_UNKNOWN_PER_COUNTRY",
+        "EDGE_PRIORITY",
+        "PROBE_443",
+        "CHECK_REQUEST_BUDGET",
+        "MAX_WORKER_ERROR_RATIO",
+    ):
         if key not in extra:
             monkeypatch.delenv(key, raising=False)
 
@@ -134,9 +143,7 @@ def test_main_generates_all_artifacts(server, monkeypatch, tmp_path):
     assert "127.0.0.1" not in json.dumps(data)
 
     nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
-    assert nodes_text.strip() == (
-        "edge.example.com:443#日本-住宅-01$sstp://vpn:vpn@public-vpn-1.opengw.net:443"
-    )
+    assert nodes_text.strip() == ("edge.example.com:443#日本-住宅-01$sstp://vpn:vpn@public-vpn-1.opengw.net:443")
 
     html = (tmp_path / "public" / "index.html").read_text(encoding="utf-8")
     assert "VPN Gate SSTP" in html
@@ -174,7 +181,9 @@ def test_derive_nodes_url_uses_github_repository(monkeypatch):
 
 
 def test_main_falls_back_to_mirror_when_primary_has_no_tcp_candidates(server, monkeypatch, tmp_path):
-    udp_only = make_csv().replace(b64("proto tcp\nremote 203.0.113.9 443\n"), b64("proto udp\nremote 203.0.113.9 1194\n"))
+    udp_only = make_csv().replace(
+        b64("proto tcp\nremote 203.0.113.9 443\n"), b64("proto udp\nremote 203.0.113.9 1194\n")
+    )
     mirror = json.dumps(
         [
             {

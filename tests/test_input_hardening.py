@@ -24,29 +24,51 @@ def source_row(host, **overrides):
     return values
 
 
-@pytest.mark.parametrize("host", [
-    "some.example#other", "foo$bad", "https://example.invalid", "bad host",
-    "host\n::warning::", "a..b", "-a.invalid", "value_.invalid",
-    "999.0.0.1", "a" * 64,
-])
+@pytest.mark.parametrize(
+    "host",
+    [
+        "some.example#other",
+        "foo$bad",
+        "https://example.invalid",
+        "bad host",
+        "host\n::warning::",
+        "a..b",
+        "-a.invalid",
+        "value_.invalid",
+        "999.0.0.1",
+        "a" * 64,
+    ],
+)
 def test_invalid_source_hostname_is_not_sent_to_checker(host):
     assert vpngate.to_sstp_nodes([source_row(host)]) == []
 
 
-@pytest.mark.parametrize(("host", "expected"), [
-    ("PUBLIC-VPN-12", "public-vpn-12.opengw.net"),
-    ("Example.Invalid", "example.invalid"),
-    ("198.51.100.22", "198.51.100.22"),
-])
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("PUBLIC-VPN-12", "public-vpn-12.opengw.net"),
+        ("Example.Invalid", "example.invalid"),
+        ("198.51.100.22", "198.51.100.22"),
+    ],
+)
 def test_valid_source_hostname_preserves_compatibility(host, expected):
     nodes = vpngate.to_sstp_nodes([source_row(host)])
     assert len(nodes) == 1 and nodes[0].host == expected
 
 
 def test_malformed_source_metadata_cannot_corrupt_display():
-    nodes = vpngate.to_sstp_nodes([source_row("fixture.invalid",
-        country_long="Japan\n\x00\u202e" + "x" * 1000, country_short="J\nP",
-        ip="not-an-ip", ping="²", score="9" * 1000)])
+    nodes = vpngate.to_sstp_nodes(
+        [
+            source_row(
+                "fixture.invalid",
+                country_long="Japan\n\x00\u202e" + "x" * 1000,
+                country_short="J\nP",
+                ip="not-an-ip",
+                ping="²",
+                score="9" * 1000,
+            )
+        ]
+    )
     assert len(nodes) == 1
     node = nodes[0]
     assert node.country_code == ""
@@ -56,8 +78,10 @@ def test_malformed_source_metadata_cannot_corrupt_display():
 
 
 def test_oversized_or_non_scalar_source_configuration_is_rejected():
-    assert vpngate.to_sstp_nodes([source_row("fixture.invalid",
-        config_b64="A" * (vpngate.MAX_CONFIG_B64_LENGTH + 1))]) == []
+    assert (
+        vpngate.to_sstp_nodes([source_row("fixture.invalid", config_b64="A" * (vpngate.MAX_CONFIG_B64_LENGTH + 1))])
+        == []
+    )
     assert vpngate.to_sstp_nodes([source_row("fixture.invalid", config_b64={"unexpected": "value"})]) == []
 
 
@@ -70,19 +94,32 @@ def test_csv_numeric_fields_with_non_ascii_digits_do_not_crash():
 
 
 def test_structured_worker_fields_never_leak_into_public_data():
-    result = run_check({
-        "success": True, "responseTime": 10, "colo": {"private": "private-marker"},
-        "exit": {
-            "ip": {"token": "private-marker"}, "country": "Japan\n",
-            "country_code": "jp", "city": ["private-marker"], "continent": "AS",
-            "asn": {"asn": "AS12345", "org": "Provider\x00Name"},
-            "is_datacenter": {"token": "private-marker"},
-        },
-    })
+    result = run_check(
+        {
+            "success": True,
+            "responseTime": 10,
+            "colo": {"private": "private-marker"},
+            "exit": {
+                "ip": {"token": "private-marker"},
+                "country": "Japan\n",
+                "country_code": "jp",
+                "city": ["private-marker"],
+                "continent": "AS",
+                "asn": {"asn": "AS12345", "org": "Provider\x00Name"},
+                "is_datacenter": {"token": "private-marker"},
+            },
+        }
+    )
     assert result["success"] and result["colo"] is None
     assert result["exit"] == {
-        "ip": None, "country": "Japan", "country_code": "JP", "city": None,
-        "continent": "AS", "asn": 12345, "org": "Provider Name", "is_datacenter": None,
+        "ip": None,
+        "country": "Japan",
+        "country_code": "JP",
+        "city": None,
+        "continent": "AS",
+        "asn": 12345,
+        "org": "Provider Name",
+        "is_datacenter": None,
     }
     public = vpngate.build_outputs([result], 1, 1, "fixture", 1, 0)
     assert "private-marker" not in json.dumps(public, allow_nan=False)

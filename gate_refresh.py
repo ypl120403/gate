@@ -1,4 +1,5 @@
 """Admission control for automatic checks. No network calls to the detection Worker."""
+
 import json
 import os
 import subprocess
@@ -34,8 +35,10 @@ def api(endpoint):
 def main():
     base = "repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions/"
     runs = api(base + "workflows/check.yml/runs?per_page=100")["workflow_runs"]
-    if not runs or len(runs) >= 100 and all(
-        timestamp(run["updated_at"]) > datetime.now(timezone.utc) - timedelta(hours=1) for run in runs
+    if (
+        not runs
+        or len(runs) >= 100
+        and all(timestamp(run["updated_at"]) > datetime.now(timezone.utc) - timedelta(hours=1) for run in runs)
     ):
         raise ValueError("Unable to verify recent history; refusing automatic check")
 

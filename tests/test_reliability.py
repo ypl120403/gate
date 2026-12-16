@@ -26,8 +26,12 @@ def test_effective_request_budget(max_nodes, budget, expected):
 
 @pytest.mark.parametrize(
     ("variable", "value"),
-    [("CHECK_REQUEST_BUDGET", "0"), ("CHECK_REQUEST_BUDGET", "-1"),
-     ("CHECK_CONCURRENCY", "33"), ("MAX_WORKER_ERROR_RATIO", "1.1")],
+    [
+        ("CHECK_REQUEST_BUDGET", "0"),
+        ("CHECK_REQUEST_BUDGET", "-1"),
+        ("CHECK_CONCURRENCY", "33"),
+        ("MAX_WORKER_ERROR_RATIO", "1.1"),
+    ],
 )
 def test_unsafe_configuration_fails_offline(monkeypatch, variable, value):
     monkeypatch.setenv("CHECK_WORKER", "checker.invalid")
@@ -38,8 +42,12 @@ def test_unsafe_configuration_fails_offline(monkeypatch, variable, value):
 
 @pytest.mark.parametrize(
     ("exception", "expected"),
-    [(requests.exceptions.ReadTimeout, "timeout"), (requests.exceptions.SSLError, "tls"),
-     (requests.exceptions.ConnectionError, "connection"), (RuntimeError, "worker_error")],
+    [
+        (requests.exceptions.ReadTimeout, "timeout"),
+        (requests.exceptions.SSLError, "tls"),
+        (requests.exceptions.ConnectionError, "connection"),
+        (RuntimeError, "worker_error"),
+    ],
 )
 def test_failure_category_hides_exception_secrets(exception, expected):
     result = run_check({}, error=exception("https://hidden.invalid/?key=private-secret"))
@@ -51,11 +59,13 @@ def test_failure_category_hides_exception_secrets(exception, expected):
 
 @pytest.mark.parametrize(
     ("payload", "category"),
-    [({"success": False, "error": "handshake failed: token-secret"}, "reported_handshake"),
-     ({"success": False, "error": "timeout: token-secret"}, "reported_timeout"),
-     ({"success": None}, "invalid_response"),
-     ({"success": "unexpected"}, "invalid_response"),
-     ({"message": "token-secret"}, "invalid_response")],
+    [
+        ({"success": False, "error": "handshake failed: token-secret"}, "reported_handshake"),
+        ({"success": False, "error": "timeout: token-secret"}, "reported_timeout"),
+        ({"success": None}, "invalid_response"),
+        ({"success": "unexpected"}, "invalid_response"),
+        ({"message": "token-secret"}, "invalid_response"),
+    ],
 )
 def test_worker_payload_diagnostic_is_controlled(payload, category):
     result = run_check(payload)
@@ -66,10 +76,9 @@ def test_worker_payload_diagnostic_is_controlled(payload, category):
 
 def fixture_csv(count):
     lines = make_csv().splitlines()
-    return "\n".join([*lines[:2], *[
-        lines[2].replace("public-vpn-1", f"public-vpn-{i + 10}")
-        for i in range(count)
-    ], "*"])
+    return "\n".join(
+        [*lines[:2], *[lines[2].replace("public-vpn-1", f"public-vpn-{i + 10}") for i in range(count)], "*"]
+    )
 
 
 def run_pipeline_fixture(monkeypatch, tmp_path, statuses, **config):
@@ -109,7 +118,11 @@ def run_pipeline_fixture(monkeypatch, tmp_path, statuses, **config):
 @pytest.mark.parametrize("max_nodes", ["0", "999"])
 def test_actual_http_attempts_are_bounded(monkeypatch, tmp_path, max_nodes):
     count, public, summary = run_pipeline_fixture(
-        monkeypatch, tmp_path, [200], CHECK_REQUEST_BUDGET="3", MAX_CHECK_NODES=max_nodes,
+        monkeypatch,
+        tmp_path,
+        [200],
+        CHECK_REQUEST_BUDGET="3",
+        MAX_CHECK_NODES=max_nodes,
     )
     data = json.loads((public / "data.json").read_text(encoding="utf8"))
     assert count == 3
@@ -172,6 +185,7 @@ def test_template_failure_does_not_overwrite_existing_output(tmp_path):
         vpngate.write_outputs({"stats": {}}, cfg, "new")
     assert (previous / "data.json").read_text(encoding="utf8") == "old"
 
+
 def test_stale_mirror_stops_before_any_worker_request(monkeypatch, tmp_path):
     from tests.test_integration import b64
 
@@ -180,15 +194,24 @@ def test_stale_mirror_stops_before_any_worker_request(monkeypatch, tmp_path):
         b64("proto udp\nremote 203.0.113.9 443\n"),
     )
     old_timestamp = int((time.time() - 72 * 3600) * 1000)
-    mirror = json.dumps([{"servers": [{
-        "hostname": "public-vpn-7",
-        "ip": "203.0.113.7",
-        "countrylong": "Japan",
-        "countryshort": "JP",
-        "ping": "20",
-        "score": "500",
-        "openvpn_configdata_base64": b64("proto tcp\nremote 203.0.113.7 443\n"),
-    }]}, old_timestamp])
+    mirror = json.dumps(
+        [
+            {
+                "servers": [
+                    {
+                        "hostname": "public-vpn-7",
+                        "ip": "203.0.113.7",
+                        "countrylong": "Japan",
+                        "countryshort": "JP",
+                        "ping": "20",
+                        "score": "500",
+                        "openvpn_configdata_base64": b64("proto tcp\nremote 203.0.113.7 443\n"),
+                    }
+                ]
+            },
+            old_timestamp,
+        ]
+    )
     handler = build_handler(udp_csv, CHECK_OK, mirror)
 
     class CountingHandler(handler):
@@ -215,6 +238,7 @@ def test_stale_mirror_stops_before_any_worker_request(monkeypatch, tmp_path):
     assert CountingHandler.checks == 0
     assert (public / "nodes.txt").read_text(encoding="utf8") == "previous"
     assert "本轮检测请求为零" in summary.read_text(encoding="utf8")
+
 
 def test_history_ignores_tasks_never_submitted():
     prior = {"fixture.invalid:443": {"last_seen": 1000, "outcomes": [True]}}

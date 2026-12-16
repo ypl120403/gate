@@ -12,8 +12,13 @@ from tests.helpers import FakeResponse, make_config
 
 def node_result(host, kind="unknown", success=True, latency=20, port=443, **kwargs):
     return {
-        "host": host, "port": port, "country": "Japan", "country_code": "JP",
-        "residential": kind, "success": success, "latency_ms": latency,
+        "host": host,
+        "port": port,
+        "country": "Japan",
+        "country_code": "JP",
+        "residential": kind,
+        "success": success,
+        "latency_ms": latency,
         **kwargs,
     }
 
@@ -33,8 +38,11 @@ def test_unknown_quota_default_preserves_all_30_nodes():
 
 
 def test_three_independent_quotas_and_duplicates():
-    nodes = [node_result(f"{kind}-{index}.invalid", kind)
-             for kind in ("residential", "datacenter", "unknown") for index in range(3)]
+    nodes = [
+        node_result(f"{kind}-{index}.invalid", kind)
+        for kind in ("residential", "datacenter", "unknown")
+        for index in range(3)
+    ]
     data = make_data([nodes[0], *nodes])
     cfg = make_config(max_residential_per_country=2, max_datacenter_per_country=1, max_unknown_per_country=3)
     selected = vpngate.select_for_publish(data, cfg)
@@ -57,7 +65,9 @@ def test_static_entries_first_by_default(monkeypatch):
     cfg = make_config(edge_hosts=("static.invalid:443", "duplicate.invalid:443"))
     monkeypatch.setattr(vpngate, "fetch_optimal_endpoints", lambda *_: ["api.invalid:443", "duplicate.invalid:443"])
     assert vpngate.get_combined_edge_hosts(cfg, object()) == [
-        "static.invalid:443", "duplicate.invalid:443", "api.invalid:443"
+        "static.invalid:443",
+        "duplicate.invalid:443",
+        "api.invalid:443",
     ]
 
 
@@ -85,7 +95,10 @@ def test_443_candidates_preserve_original_and_dedupe():
     ]
     expanded = vpngate.expand_443_candidates(nodes)
     assert [(node.host, node.port) for node in expanded] == [
-        ("a.invalid", 8443), ("a.invalid", 443), ("b.invalid", 1194), ("b.invalid", 443)
+        ("a.invalid", 8443),
+        ("a.invalid", 443),
+        ("b.invalid", 1194),
+        ("b.invalid", 443),
     ]
 
 
@@ -95,10 +108,14 @@ def test_historical_stability_changes_selection():
     history = {}
     now = 1_000_000
     for offset in range(4):
-        history = gate_history.record_history(history, [
-            node_result(stable, success=True),
-            node_result(unstable, success=False),
-        ], now + offset)
+        history = gate_history.record_history(
+            history,
+            [
+                node_result(stable, success=True),
+                node_result(unstable, success=False),
+            ],
+            now + offset,
+        )
     fresh = [node_result(unstable, latency=1), node_result(stable, latency=100)]
     gate_history.record_history(history, fresh, now + 4)
     selected = vpngate.select_for_publish(make_data(fresh), make_config(max_unknown_per_country=1))
@@ -110,10 +127,14 @@ def test_historical_stability_changes_selection():
 def test_worker_errors_and_timeouts_do_not_penalize_history():
     now = 1_000_000
     history = gate_history.record_history({}, [node_result("test.invalid")], now)
-    result = gate_history.record_history(history, [
-        node_result("test.invalid", success=False, worker_error=True),
-        node_result("test.invalid", success=False, error="整体检测超时，未完成"),
-    ], now + 1)
+    result = gate_history.record_history(
+        history,
+        [
+            node_result("test.invalid", success=False, worker_error=True),
+            node_result("test.invalid", success=False, error="整体检测超时，未完成"),
+        ],
+        now + 1,
+    )
     assert result == history
 
 
@@ -144,15 +165,20 @@ def test_completed_result_at_deadline_is_retained(monkeypatch):
     node = vpngate.Node("fixture.invalid", 443, "", "", "")
     future = Future()
     future.set_result(node_result(node.host))
+
     class Executor:
         def __init__(self, **kwargs):
             pass
+
         def submit(self, *args):
             return future
+
         def shutdown(self, **kwargs):
             pass
+
     def deadline(*args, **kwargs):
         raise TimeoutError()
+
     monkeypatch.setattr(vpngate, "ThreadPoolExecutor", Executor)
     monkeypatch.setattr(vpngate, "as_completed", deadline)
     results, timed_out = vpngate.check_all([node], object(), make_config())
@@ -162,13 +188,17 @@ def test_completed_result_at_deadline_is_retained(monkeypatch):
 
 def test_submission_error_is_recorded_and_pool_is_cleaned(monkeypatch):
     closed = []
+
     class Executor:
         def __init__(self, **kwargs):
             pass
+
         def submit(self, *args):
             raise RuntimeError("executor shutdown")
+
         def shutdown(self, **kwargs):
             closed.append(kwargs)
+
     monkeypatch.setattr(vpngate, "ThreadPoolExecutor", Executor)
     results, timed_out = vpngate.check_all([vpngate.Node("fixture.invalid", 443, "", "", "")], object(), make_config())
     assert timed_out == 0
@@ -177,13 +207,16 @@ def test_submission_error_is_recorded_and_pool_is_cleaned(monkeypatch):
     assert closed == [{"wait": False, "cancel_futures": True}]
 
 
-def test_workflow_has_schedule_and_history_cache():
-    workflow = (Path(vpngate.REPO_DIR) / ".github/workflows/check.yml").read_text(encoding="utf-8")
+def test_production_workflow_has_schedule_and_durable_state_gate():
+    root = Path(vpngate.REPO_DIR) / ".github/workflows"
+    workflow = (root / "gate-production.yml").read_text(encoding="utf-8")
+    retired = (root / "check.yml").read_text(encoding="utf-8")
     assert "cron: '47 * * * *'" in workflow
-    assert "actions/cache/restore@v4" in workflow
-    assert "actions/cache/save@v4" in workflow
-    assert "MAX_UNKNOWN_PER_COUNTRY:" in workflow
-    assert workflow.index("Upload artifact") < workflow.index("Save recent detection history")
-    assert workflow.index("Save recent detection history") < workflow.index("Deploy to GitHub Pages")
-    assert "needs: [check, recover]" in workflow
-    assert "inputs.reuse_run_id == ''" in workflow
+    assert "vars.GATE_PRODUCTION_ENABLED == 'true'" in workflow
+    assert "GATE_CLOUD_BUDGET: 'true'" in workflow
+    assert "GATE_INIT_BUDGET: 'false'" in workflow
+    assert "gate_production.py --output staged-public" in workflow
+    assert "needs: check" in workflow
+    assert workflow.index("Verify authorities, perform bounded transaction") < workflow.index("Upload artifact")
+    assert workflow.index("Reject stale publication before deployment") < workflow.index("Deploy to GitHub Pages")
+    assert "schedule:" not in retired and "vpngate.py" not in retired

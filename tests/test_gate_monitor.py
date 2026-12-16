@@ -21,8 +21,7 @@ NOW = datetime(2026, 12, 10, 5, 47, tzinfo=timezone.utc)
 def gate_data(generated=NOW, **stats):
     return {
         "generated_at": generated.strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "stats": {"submitted": 30, "success": 12, "published": 10,
-                  "worker_errors": 2, "not_submitted": 0, **stats},
+        "stats": {"submitted": 30, "success": 12, "published": 10, "worker_errors": 2, "not_submitted": 0, **stats},
         "countries": {"PRIVATE": {"nodes": [{"host": "secret-host.invalid", "token": "sensitive"}]}},
     }
 

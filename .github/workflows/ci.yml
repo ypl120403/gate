@@ -1,36 +1,73 @@
-name: CI
-
+name: Gate CI and isolated handoff
 on:
   push:
+    branches: [main, validation/gate-128-beta1]
   pull_request:
-  workflow_dispatch:
-
+    branches: [main]
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  test:
+  regression:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: pip
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt -r requirements-dev.txt
-
-      - name: Lint
-        run: ruff check .
-
-      - name: Unit tests
-        run: pytest
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - run: ruff check . && ruff format --check .
+      - run: python acceptance/isolated_test.py -o addopts= -q
+  stage:
+    if: github.repository == 'ypl120403/gate' && github.event_name == 'push' && github.ref == 'refs/heads/validation/gate-128-beta1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      anchor: ${{ steps.stage.outputs.anchor }}
+      pin: ${{ steps.stage.outputs.pin }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - run: python acceptance/round4_cloud_preflight.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: python vpngate.py --check-config
+        env:
+          DOMAIN: ${{ secrets.DOMAIN }}
+          CHECK_REQUEST_BUDGET: '40'
+      - id: stage
+        run: python acceptance/cloud_round5.py 1
+        env:
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+  verify:
+    needs: stage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - name: Verify isolated state in a new runner
+        env:
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+          ANCHOR: ${{ needs.stage.outputs.anchor }}
+          PIN: ${{ needs.stage.outputs.pin }}
+        run: python acceptance/cloud_round5.py 2 --anchor "$ANCHOR" --prior "$PIN"

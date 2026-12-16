@@ -8,10 +8,17 @@ NOW = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
 RUN = {"id": 4, "event": "schedule", "updated_at": NOW.isoformat()}
 
 
-@pytest.mark.parametrize("minutes,conclusion,due", [
-    (59, "failed", False), (0, "success", False), (60, "success", True),
-    (30, "skipped", True), (90, "success", True), (2, None, False)
-])
+@pytest.mark.parametrize(
+    "minutes,conclusion,due",
+    [
+        (59, "failed", False),
+        (0, "success", False),
+        (60, "success", True),
+        (30, "skipped", True),
+        (90, "success", True),
+        (2, None, False),
+    ],
+)
 def test_cooldown(minutes, conclusion, due):
     job = {"name": "check", "started_at": (NOW - timedelta(minutes=minutes)).isoformat(), "conclusion": conclusion}
     assert allowed([RUN], "5", NOW, lambda _: [job]) is due

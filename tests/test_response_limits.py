@@ -112,7 +112,9 @@ def test_oversized_primary_source_falls_back_to_valid_mirror(monkeypatch):
 def test_oversized_entry_api_response_is_not_partially_used(monkeypatch):
     monkeypatch.setattr(vpngate, "MAX_ENTRY_RESPONSE_BYTES", 12)
     response = FakeResponse(content=b"example.invalid:443\n")
-    assert vpngate.fetch_optimal_endpoints(make_config(optimal_api="https://fixture.invalid"), FakeSession(response)) == []
+    assert (
+        vpngate.fetch_optimal_endpoints(make_config(optimal_api="https://fixture.invalid"), FakeSession(response)) == []
+    )
     assert response.closed
 
 

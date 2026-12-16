@@ -42,7 +42,7 @@ class FakeResponse:
 
     def iter_content(self, chunk_size):
         for index in range(0, len(self.content), chunk_size):
-            yield self.content[index:index + chunk_size]
+            yield self.content[index : index + chunk_size]
 
     def raise_for_status(self):
         if self.status_code >= 400:

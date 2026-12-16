@@ -24,9 +24,13 @@ import json
 import math
 import os
 import re
+import shutil
+import sqlite3
 import sys
+import tempfile
 import time
 import unicodedata
+import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -40,8 +44,19 @@ from requests.adapters import HTTPAdapter
 from urllib3.exceptions import ReadTimeoutError
 from urllib3.util.retry import Retry
 
-from gate_history import load_history, record_history, stability_score
+import gate_member_shadow
+import gate_output_binding
+import gate_output_journal
+import gate_quality
+import gate_staging
+from gate_budget import WINDOW, BudgetError, GitStore, LocalStore, ReservedSession
+from gate_budget_guard import configured_budget
+from gate_exit_evidence import enrich_native, load_catalog
+from gate_history import MAX_HISTORY_BYTES, load_history, record_history, stability_score
 from gate_monitor import save_run_metrics
+from gate_observations import JournalError, ObservationJournal
+from gate_planner import plan, scope_for
+from gate_publish_guard import inspect_proposal, parse_policy
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -61,11 +76,10 @@ def build_info():
     sha = os.getenv("GITHUB_SHA", "")
     run = os.getenv("GITHUB_RUN_ID", "")
     return {
-        "version": "1.2.7",
+        "version": "1.2.8-beta.1",
         "commit": sha[:12] if re.fullmatch("[0-9a-f]{40}", sha) else "",
         "run_id": run if re.fullmatch("[0-9]{1,20}", run) else "",
     }
-
 
 
 DEFAULT_REQUEST_BUDGET = 200
@@ -76,8 +90,26 @@ MAX_CONFIG_B64_LENGTH = 128 * 1024
 MAX_SOURCE_BYTES = 16 * 1024 * 1024
 MAX_CHECK_RESPONSE_BYTES = 256 * 1024
 MAX_ENTRY_RESPONSE_BYTES = 512 * 1024
-STOP_FAILURE_CODES = frozenset({"rate_limit", "access_denied", "redirect", "invalid_response", "response_too_large"})
+STOP_FAILURE_CODES = frozenset(
+    {
+        "rate_limit",
+        "access_denied",
+        "redirect",
+        "invalid_response",
+        "response_too_large",
+        "resource_limit",
+        "service_circuit",
+        "node_failure_circuit",
+    }
+)
+PROBE_CONCURRENCY = 4
+SERVICE_FAILURE_THRESHOLD = 8
+NODE_FAILURE_THRESHOLD = 32
+NODE_FAILURE_CODES = frozenset({"reported_timeout", "reported_handshake", "timeout", "tls", "connection"})
 FAILURE_LABELS = {
+    "node_failure_circuit": "连续多节点超时或握手失败，保护性停止（非 Worker 故障结论）",
+    "resource_limit": "Cloudflare 1102 资源超限（CPU 或内存）",
+    "service_circuit": "持续 HTTP 502/503/504 服务异常，停止送检",
     "rate_limit": "HTTP 429 限流",
     "access_denied": "HTTP 401/403 访问受限",
     "redirect": "HTTP 重定向",
@@ -99,9 +131,7 @@ FAILURE_LABELS = {
 
 # VPN Gate 没有 HTTPS 接口，官方 API 只提供 HTTP。
 DEFAULT_VPNGATE_API = "http://www.vpngate.net/api/iphone/"
-DEFAULT_VPNGATE_MIRROR = (
-    "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json"
-)
+DEFAULT_VPNGATE_MIRROR = "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json"
 DEFAULT_OPTIMAL_API = "https://cf.090227.xyz/cmcc?ips=8"
 
 # 占位符检测只针对完整主机名和保留示例域名。
@@ -130,35 +160,131 @@ DEFAULT_EDGE_HOSTS = [
 ]
 
 DATA_CENTER_ORG_KEYWORDS = [
-    "GOOGLE", "AMAZON", "AWS", "MICROSOFT", "OVH", "HETZNER", "DIGITALOCEAN",
-    "AKAMAI", "CLOUDFLARE", "FASTLY", "RACKSPACE", "EQUINIX", "LINODE", "VULTR",
-    "HURRICANE", "TENCENT", "ALIBABA", "ALIYUN", "LEASEWEB",
+    "GOOGLE",
+    "AMAZON",
+    "AWS",
+    "MICROSOFT",
+    "OVH",
+    "HETZNER",
+    "DIGITALOCEAN",
+    "AKAMAI",
+    "CLOUDFLARE",
+    "FASTLY",
+    "RACKSPACE",
+    "EQUINIX",
+    "LINODE",
+    "VULTR",
+    "HURRICANE",
+    "TENCENT",
+    "ALIBABA",
+    "ALIYUN",
+    "LEASEWEB",
 ]
 
 RESIDENTIAL_ORG_KEYWORDS = [
-    "NTT EAST", "NTT WEST", "NTT COMMUNICATIONS", "NTT BROADBAND", "KDDI", "DOCOMO",
-    "SOFTBANK", "AU COMMUNICATIONS", "J:COM", "JCOM", "OCN", "BIGLOBE",
-    "IIJ", "SEIKO", "CLEVER-NET", "AT&T", "COMCAST", "XFINITY", "VERIZON",
-    "TELUS", "ROGERS", "BELL CANADA", "VODAFONE", "ORANGE", "DEUTSCHE TELEKOM",
-    "BREEZE", "TIM S.P.A", "LIBERO", "FASTWEB", "FREE FRANCE", "BT OPEN",
+    "NTT EAST",
+    "NTT WEST",
+    "NTT COMMUNICATIONS",
+    "NTT BROADBAND",
+    "KDDI",
+    "DOCOMO",
+    "SOFTBANK",
+    "AU COMMUNICATIONS",
+    "J:COM",
+    "JCOM",
+    "OCN",
+    "BIGLOBE",
+    "IIJ",
+    "SEIKO",
+    "CLEVER-NET",
+    "AT&T",
+    "COMCAST",
+    "XFINITY",
+    "VERIZON",
+    "TELUS",
+    "ROGERS",
+    "BELL CANADA",
+    "VODAFONE",
+    "ORANGE",
+    "DEUTSCHE TELEKOM",
+    "BREEZE",
+    "TIM S.P.A",
+    "LIBERO",
+    "FASTWEB",
+    "FREE FRANCE",
+    "BT OPEN",
 ]
 
 COUNTRY_ZH = {
-    "JP": "日本", "KR": "韩国", "US": "美国", "CA": "加拿大", "RU": "俄罗斯",
-    "RO": "罗马尼亚", "TH": "泰国", "VN": "越南", "DE": "德国", "FR": "法国",
-    "GB": "英国", "UK": "英国", "SG": "新加坡", "TW": "台湾", "HK": "香港",
-    "CN": "中国", "AU": "澳大利亚", "NL": "荷兰", "SE": "瑞典", "CH": "瑞士",
-    "IT": "意大利", "ES": "西班牙", "PL": "波兰", "IN": "印度", "BR": "巴西",
-    "MX": "墨西哥", "ID": "印度尼西亚", "MY": "马来西亚", "PH": "菲律宾",
-    "TR": "土耳其", "UA": "乌克兰", "CZ": "捷克", "GR": "希腊", "PT": "葡萄牙",
-    "FI": "芬兰", "NO": "挪威", "DK": "丹麦", "IE": "爱尔兰", "BE": "比利时",
-    "AT": "奥地利", "HU": "匈牙利", "AR": "阿根廷", "CL": "智利", "CO": "哥伦比亚",
-    "NZ": "新西兰", "ZA": "南非", "IL": "以色列", "AE": "阿联酋", "SA": "沙特",
-    "EG": "埃及", "HR": "克罗地亚", "BY": "白俄罗斯", "GD": "格林纳达",
-    "LV": "拉脱维亚", "EE": "爱沙尼亚", "LT": "立陶宛", "SK": "斯洛伐克",
-    "SI": "斯洛文尼亚", "BG": "保加利亚", "RS": "塞尔维亚", "GE": "格鲁吉亚",
-    "MD": "摩尔多瓦", "AM": "亚美尼亚", "KZ": "哈萨克斯坦", "UZ": "乌兹别克斯坦",
-    "MN": "蒙古", "NP": "尼泊尔", "LK": "斯里兰卡", "MM": "缅甸",
+    "JP": "日本",
+    "KR": "韩国",
+    "US": "美国",
+    "CA": "加拿大",
+    "RU": "俄罗斯",
+    "RO": "罗马尼亚",
+    "TH": "泰国",
+    "VN": "越南",
+    "DE": "德国",
+    "FR": "法国",
+    "GB": "英国",
+    "UK": "英国",
+    "SG": "新加坡",
+    "TW": "台湾",
+    "HK": "香港",
+    "CN": "中国",
+    "AU": "澳大利亚",
+    "NL": "荷兰",
+    "SE": "瑞典",
+    "CH": "瑞士",
+    "IT": "意大利",
+    "ES": "西班牙",
+    "PL": "波兰",
+    "IN": "印度",
+    "BR": "巴西",
+    "MX": "墨西哥",
+    "ID": "印度尼西亚",
+    "MY": "马来西亚",
+    "PH": "菲律宾",
+    "TR": "土耳其",
+    "UA": "乌克兰",
+    "CZ": "捷克",
+    "GR": "希腊",
+    "PT": "葡萄牙",
+    "FI": "芬兰",
+    "NO": "挪威",
+    "DK": "丹麦",
+    "IE": "爱尔兰",
+    "BE": "比利时",
+    "AT": "奥地利",
+    "HU": "匈牙利",
+    "AR": "阿根廷",
+    "CL": "智利",
+    "CO": "哥伦比亚",
+    "NZ": "新西兰",
+    "ZA": "南非",
+    "IL": "以色列",
+    "AE": "阿联酋",
+    "SA": "沙特",
+    "EG": "埃及",
+    "HR": "克罗地亚",
+    "BY": "白俄罗斯",
+    "GD": "格林纳达",
+    "LV": "拉脱维亚",
+    "EE": "爱沙尼亚",
+    "LT": "立陶宛",
+    "SK": "斯洛伐克",
+    "SI": "斯洛文尼亚",
+    "BG": "保加利亚",
+    "RS": "塞尔维亚",
+    "GE": "格鲁吉亚",
+    "MD": "摩尔多瓦",
+    "AM": "亚美尼亚",
+    "KZ": "哈萨克斯坦",
+    "UZ": "乌兹别克斯坦",
+    "MN": "蒙古",
+    "NP": "尼泊尔",
+    "LK": "斯里兰卡",
+    "MM": "缅甸",
 }
 
 _PROTO_TCP_RE = re.compile(r"^proto\s+(tcp|tcp4|tcp6|tcp-client)\b", re.M)
@@ -283,13 +409,22 @@ def normalize_worker_base(raw: str) -> str:
     sstp_params = [item for item in params if item.startswith("sstp=")]
     if len(sstp_params) > 1:
         raise ConfigError("检测 Worker 地址包含多个 sstp 参数")
-    credentials = sstp_params[0][len("sstp="):] if sstp_params else ""
+    credentials = sstp_params[0][len("sstp=") :] if sstp_params else ""
     if "@" in credentials and not credentials.endswith("@"):
         raise ConfigError("检测 Worker 地址须为待填入节点地址的前缀")
     if "@" not in credentials:
         credentials = (credentials or "vpn:vpn") + "@"
     query = "&".join([item for item in params if not item.startswith("sstp=")] + ["sstp=" + credentials])
     return f"{parts.scheme}://{parts.netloc}{path}?{query}"
+
+
+def normalize_edgetunnel_base(raw: str) -> str:
+    """Native admin API: HTTPS only, exact route, fixed VPN Gate credentials."""
+    base = normalize_worker_base(raw)
+    parts = urlsplit(base)
+    if parts.scheme != "https" or parts.path not in ("/check", "/admin/check") or parts.query != "sstp=vpn:vpn@":
+        raise ConfigError("edgetunnel 模式仅接受 HTTPS 主机或 /admin/check 检测地址，不接受额外参数")
+    return f"https://{parts.netloc}/admin/check?sstp=vpn:vpn@"
 
 
 def _is_ipv6(text: str) -> bool:
@@ -304,9 +439,10 @@ def _is_ipv6(text: str) -> bool:
 
 def normalize_hostname(host: str) -> str | None:
     """Validate a bare DNS hostname or IPv4 address without stripping arbitrary suffixes."""
-    if not isinstance(host, str) or not 0 < len(host) <= 253 or not all(
-        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
-        for label in host.split(".")
+    if (
+        not isinstance(host, str)
+        or not 0 < len(host) <= 253
+        or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in host.split("."))
     ):
         return None
     if "." in host and all(part.isdecimal() for part in host.split(".")):
@@ -321,7 +457,7 @@ def clean_text(value: Any, limit: int = 160) -> str:
     """Keep bounded, single-line display text; discard structured or control-character input."""
     if not isinstance(value, str):
         return ""
-    text = "".join(" " if unicodedata.category(char) in {"Cc", "Cf", "Cs"} else char for char in value[:limit * 4])
+    text = "".join(" " if unicodedata.category(char) in {"Cc", "Cf", "Cs"} else char for char in value[: limit * 4])
     return " ".join(text.split())[:limit]
 
 
@@ -459,6 +595,11 @@ class Config:
     history_file: str = ""
     request_budget: int = DEFAULT_REQUEST_BUDGET
     max_worker_error_ratio: float = 0.5
+    check_backend: str = "legacy"
+    probe_epoch: int = 0
+    incremental: bool = False
+    pace_minutes: int = 60
+    split_pace: bool = False
 
     @property
     def effective_request_limit(self) -> int:
@@ -472,7 +613,17 @@ class Config:
             domain = os.environ.get("DOMAIN", "").strip()
             if domain:
                 raw_worker = domain
-        worker_base = normalize_worker_base(raw_worker)
+        backend = os.environ.get("CHECK_BACKEND", "legacy").strip().lower()
+        if backend not in ("legacy", "edgetunnel"):
+            raise ConfigError("CHECK_BACKEND 只能是 legacy 或 edgetunnel")
+        if backend == "edgetunnel":
+            worker_base = normalize_edgetunnel_base(raw_worker)
+            if not os.environ.get("EDGETUNNEL_PASSWORD", "").strip():
+                raise ConfigError("edgetunnel 模式需要 Secret EDGETUNNEL_PASSWORD")
+        else:
+            worker_base = normalize_worker_base(raw_worker)
+            if urlsplit(worker_base).path == "/admin/check":
+                raise ConfigError("/admin/check 需要 CHECK_BACKEND=edgetunnel")
 
         static_raw = os.environ.get("HOSTS_ENTRY", "").strip()
         if not static_raw:
@@ -481,7 +632,9 @@ class Config:
         if not edge_hosts:
             edge_hosts = [h for h in (normalize_endpoint(x) for x in DEFAULT_EDGE_HOSTS) if h]
 
-        group_by = os.environ.get("GROUP_BY", "").strip().lower() or "registered"
+        group_by = os.environ.get("GROUP_BY", "").strip().lower() or (
+            "exit" if backend == "edgetunnel" else "registered"
+        )
         if group_by not in GROUP_BY_CHOICES:
             raise ConfigError(f"GROUP_BY 只能是 {' / '.join(GROUP_BY_CHOICES)}，当前值：{group_by!r}")
 
@@ -501,6 +654,15 @@ class Config:
         if concurrency > MAX_CONCURRENCY:
             raise ConfigError(f"CHECK_CONCURRENCY 不能大于 {MAX_CONCURRENCY}")
 
+        incremental = os.environ.get("GATE_INCREMENTAL", "false").strip().lower()
+        if incremental not in ("true", "false", "1", "0"):
+            raise ConfigError("GATE_INCREMENTAL 只能是 true、false、1 或 0")
+        pace_minutes = _env_int("GATE_PACE_MINUTES", 60, minimum=30, maximum=120)
+        split_pace = os.environ.get("GATE_SPLIT_PACE", "false").strip().lower()
+        if split_pace not in ("true", "false", "1", "0") or (
+            split_pace in ("true", "1") and incremental not in ("true", "1")
+        ):
+            raise ConfigError("GATE_SPLIT_PACE requires incremental mode and a boolean value")
         return cls(
             vpngate_api=os.environ.get("VPNGATE_API", DEFAULT_VPNGATE_API),
             vpngate_mirror=os.environ.get("VPNGATE_MIRROR", DEFAULT_VPNGATE_MIRROR),
@@ -526,6 +688,10 @@ class Config:
             history_file=history_file,
             request_budget=_env_int("CHECK_REQUEST_BUDGET", DEFAULT_REQUEST_BUDGET, minimum=1),
             max_worker_error_ratio=_env_float("MAX_WORKER_ERROR_RATIO", 0.5),
+            check_backend=backend,
+            incremental=incremental in ("true", "1"),
+            pace_minutes=pace_minutes,
+            split_pace=split_pace in ("true", "1"),
         )
 
 
@@ -664,7 +830,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
         )
 
     rows: list[dict[str, Any]] = []
-    for line in lines[header_idx + 1:]:
+    for line in lines[header_idx + 1 :]:
         if line.startswith(("*", "#")):
             continue
         try:
@@ -714,6 +880,7 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
     for server in servers:
         if not isinstance(server, dict):
             continue
+
         def text_value(*keys: str) -> str:
             for key in keys:
                 value = server.get(key)
@@ -849,11 +1016,15 @@ def classify_network(org: str | None, is_datacenter: bool | None) -> str:
         return "datacenter"
     upper = (org or "").upper()
     if upper:
-        if any(re.search(r"(?<![A-Z0-9])" + re.escape(keyword) + r"(?![A-Z0-9])", upper)
-               for keyword in DATA_CENTER_ORG_KEYWORDS):
+        if any(
+            re.search(r"(?<![A-Z0-9])" + re.escape(keyword) + r"(?![A-Z0-9])", upper)
+            for keyword in DATA_CENTER_ORG_KEYWORDS
+        ):
             return "datacenter"
-        if any(re.search(r"(?<![A-Z0-9])" + re.escape(keyword) + r"(?![A-Z0-9])", upper)
-               for keyword in RESIDENTIAL_ORG_KEYWORDS):
+        if any(
+            re.search(r"(?<![A-Z0-9])" + re.escape(keyword) + r"(?![A-Z0-9])", upper)
+            for keyword in RESIDENTIAL_ORG_KEYWORDS
+        ):
             return "residential"
     return "unknown"
 
@@ -862,8 +1033,11 @@ def classify_network(org: str | None, is_datacenter: bool | None) -> str:
 # 检测
 # ---------------------------------------------------------------------------
 def new_result(
-    node: Node, error: str | None = None, worker_error: bool = False,
-    *, failure_code: str | None = None,
+    node: Node,
+    error: str | None = None,
+    worker_error: bool = False,
+    *,
+    failure_code: str | None = None,
 ) -> dict[str, Any]:
     """生成一条「默认失败」的检测结果，后续按 Worker 返回再改写。"""
     result: dict[str, Any] = node.to_dict()
@@ -898,6 +1072,40 @@ def as_bool(value: Any) -> bool:
     return False
 
 
+def login_edgetunnel(session: requests.Session, cfg: Config) -> None:
+    """Use the existing /login endpoint; never derive or log admin cookies."""
+    parts = urlsplit(cfg.worker_base)
+    url = f"https://{parts.netloc}/login"
+    try:
+        with session.post(
+            url,
+            data={"password": os.environ["EDGETUNNEL_PASSWORD"]},
+            timeout=request_timeout(cfg.check_timeout),
+            allow_redirects=False,
+            stream=True,
+        ) as response:
+            if response.status_code != 200:
+                raise ValueError("login status")
+            payload = json.loads(read_bounded_response(response, MAX_CHECK_RESPONSE_BYTES))
+            if not isinstance(payload, dict) or payload.get("success") is not True:
+                raise ValueError("login response")
+            if not any(c.name == "auth" and c.value and c.secure for c in session.cookies):
+                raise ValueError("missing secure auth cookie")
+    except Exception:
+        raise ConfigError(
+            "edgetunnel 登录失败；请检查 DOMAIN、管理员密码及访问限制。本轮停止，不覆盖旧订阅。"
+        ) from None
+
+
+def is_resource_limit(body: bytes) -> bool:
+    """Recognize explicit resource-limit error pages, not arbitrary occurrences of 1102."""
+    return bool(
+        re.search(rb"\berror\s*[:#]?\s*1102\b", body, re.I)
+        or re.search(rb"worker\s+exceeded\s+(?:its\s+)?resource\s+limits?\b", body, re.I)
+        or re.search(rb"cf-error-code[^>]*>\s*1102\s*<", body, re.I)
+    )
+
+
 def check_one(
     node: Node,
     session: requests.Session,
@@ -921,16 +1129,34 @@ def check_one(
                 else:
                     result["failure_code"] = "http_error"
                 result["worker_error"] = True
+                if 500 <= status < 600:
+                    result["http_status"] = status
+                    try:
+                        body = read_bounded_response(response, MAX_CHECK_RESPONSE_BYTES)
+                    except ResponseTooLarge:
+                        result.update(error=FAILURE_LABELS["response_too_large"], failure_code="response_too_large")
+                    except (requests.exceptions.RequestException, OSError):
+                        pass
+                    else:
+                        if is_resource_limit(body):
+                            result.update(error=FAILURE_LABELS["resource_limit"], failure_code="resource_limit")
                 return result
 
+            body = b""
             try:
-                payload = json.loads(read_bounded_response(response, MAX_CHECK_RESPONSE_BYTES))
+                body = read_bounded_response(response, MAX_CHECK_RESPONSE_BYTES)
+                payload = json.loads(body)
             except ResponseTooLarge:
                 result["error"] = FAILURE_LABELS["response_too_large"]
                 result["worker_error"] = True
                 result["failure_code"] = "response_too_large"
                 return result
             except (ValueError, RecursionError):
+                if is_resource_limit(body):
+                    result.update(
+                        error=FAILURE_LABELS["resource_limit"], worker_error=True, failure_code="resource_limit"
+                    )
+                    return result
                 result["error"] = "检测地址返回非 JSON，请核对 DOMAIN 是否指向检测 Worker 的 /check"
                 result["worker_error"] = True
                 result["failure_code"] = "invalid_response"
@@ -944,7 +1170,9 @@ def check_one(
         raw_success = payload["success"]
         if not (
             isinstance(raw_success, bool)
-            or (isinstance(raw_success, str) and raw_success.strip().lower() in {"true", "false", "1", "0", "yes", "no"})
+            or (
+                isinstance(raw_success, str) and raw_success.strip().lower() in {"true", "false", "1", "0", "yes", "no"}
+            )
             or (isinstance(raw_success, (int, float)) and raw_success in (0, 1))
         ):
             result["error"] = FAILURE_LABELS["invalid_response"]
@@ -952,6 +1180,18 @@ def check_one(
             result["failure_code"] = "invalid_response"
             return result
         success = as_bool(raw_success)
+        native = urlsplit(worker_base).path == "/admin/check"
+        if native and success:
+            ip = valid_ip(payload.get("ip"))
+            loc = country_code(payload.get("loc"))
+            expected = f"sstp://vpn:vpn@{node.host}:{node.port}"
+            if not ip or not loc or payload.get("proxy") != expected:
+                result.update(
+                    error=FAILURE_LABELS["invalid_response"], worker_error=True, failure_code="invalid_response"
+                )
+                return result
+            # The native trace contains IP and location only. Do not infer ASN or network type.
+            payload = {**payload, "exit": {"ip": ip, "country_code": loc}}
         result["success"] = success
         result["status"] = "success" if success else "failed"
         try:
@@ -1023,6 +1263,11 @@ def check_all(
     next_index = 0
     timed_out = 0
     stopped = False
+    service_streak = 0
+    node_streak = 0
+    any_success = False
+    diversified = False
+    nodes = list(nodes)
     deadline = time.monotonic() + cfg.deadline_s
     pool = ThreadPoolExecutor(max_workers=cfg.concurrency)
 
@@ -1033,7 +1278,10 @@ def check_all(
             result = future.result()
         except Exception:
             result = new_result(
-                node, error=FAILURE_LABELS["worker_error"], worker_error=True, failure_code="worker_error",
+                node,
+                error=FAILURE_LABELS["worker_error"],
+                worker_error=True,
+                failure_code="worker_error",
             )
         result["request_submitted"] = True
         results.append(result)
@@ -1043,21 +1291,61 @@ def check_all(
     # Batch size is at most concurrency; no unbounded queue of Worker requests.
     try:
         while next_index < len(nodes) and not stopped and time.monotonic() < deadline:
-            batch_end = min(next_index + cfg.concurrency, len(nodes))
+            batch_start = len(results)
+            width = (
+                min(PROBE_CONCURRENCY, cfg.concurrency)
+                if next_index == 0 or service_streak or node_streak
+                else cfg.concurrency
+            )
+            if node_streak:
+                width = min(width, NODE_FAILURE_THRESHOLD - node_streak)
+            batch_end = min(next_index + width, len(nodes))
             while next_index < batch_end and time.monotonic() < deadline:
                 node = nodes[next_index]
                 next_index += 1
                 try:
                     pending[pool.submit(check_one, node, session, cfg.worker_base, cfg.check_timeout)] = node
                 except RuntimeError:
-                    results.append(new_result(
-                        node, error=FAILURE_LABELS["submission"], worker_error=True, failure_code="submission",
-                    ))
+                    results.append(
+                        new_result(
+                            node,
+                            error=FAILURE_LABELS["submission"],
+                            worker_error=True,
+                            failure_code="submission",
+                        )
+                    )
             try:
                 for future in as_completed(pending, timeout=max(0.0, deadline - time.monotonic())):
                     accept(future)
             except TimeoutError:
                 break
+            # Only complete batches of transient HTTP errors count toward a circuit.
+            # A mixed/healthy batch resets the streak; node handshake failures are not service failures.
+            batch = results[batch_start:]
+            if batch and all(
+                r.get("failure_code") == "http_error" and r.get("http_status") in (502, 503, 504) for r in batch
+            ):
+                service_streak += len(batch)
+                if service_streak >= SERVICE_FAILURE_THRESHOLD:
+                    batch[-1].update(error=FAILURE_LABELS["service_circuit"], failure_code="service_circuit")
+                    stopped = True
+            else:
+                service_streak = 0
+            any_success = any_success or any(r.get("success") for r in batch)
+            if not any_success and batch and all(r.get("failure_code") in NODE_FAILURE_CODES for r in batch):
+                node_streak += len(batch)
+                if node_streak >= NODE_FAILURE_THRESHOLD:
+                    batch[-1].update(error=FAILURE_LABELS["node_failure_circuit"], failure_code="node_failure_circuit")
+                    stopped = True
+                elif not diversified:
+                    remaining = nodes[next_index:]
+                    stride = max(1, (len(remaining) + 27) // 28)
+                    start = getattr(cfg, "probe_epoch", 0) % stride
+                    offsets = list(range(start, stride)) + list(range(start))
+                    nodes[next_index:] = [n for offset in offsets for n in remaining[offset::stride]]
+                    diversified = True
+            else:
+                node_streak = 0
         # A request may have completed just as the deadline expired.
         for future in list(pending):
             if future.done() and not future.cancelled():
@@ -1192,6 +1480,7 @@ def count_country_mismatch(nodes: Iterable[dict[str, Any]]) -> int:
 
 def publish_sort_key(node: dict[str, Any]) -> tuple:
     return (
+        *gate_quality.rank(node),
         node.get("residential") != "residential",
         -stability_score(node),
         node.get("latency_ms") is None,
@@ -1228,9 +1517,7 @@ def build_outputs(
         group["residential"] = sum(1 for n in group["nodes"] if n.get("residential") == "residential")
         group["datacenter"] = sum(1 for n in group["nodes"] if n.get("residential") == "datacenter")
         group["unknown"] = group["count"] - group["residential"] - group["datacenter"]
-        group["nodes"].sort(
-            key=publish_sort_key
-        )
+        group["nodes"].sort(key=publish_sort_key)
 
     stats = {
         "raw_nodes": raw_count,
@@ -1284,6 +1571,8 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
     best_by_host: dict[str, tuple[str, dict[str, Any]]] = {}
     for code, group in ordered:
         for node in group["nodes"]:
+            if not gate_quality.eligible(node):
+                continue
             host_key = str(node.get("host") or "").lower()
             previous = best_by_host.get(host_key)
             if previous is None or (publish_sort_key(node), code) < (publish_sort_key(previous[1]), previous[0]):
@@ -1291,6 +1580,8 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
     for code, group in ordered:
         counters: Counter[str] = Counter()
         for node in sorted(group["nodes"], key=publish_sort_key):
+            if not gate_quality.eligible(node):
+                continue
             kind = node.get("residential")
             if kind not in limits:
                 kind = "unknown"
@@ -1335,7 +1626,9 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
         kind_key = node.get("residential") if node.get("residential") in ("residential", "datacenter") else "unknown"
         counters[(code, kind_key)] = counters.get((code, kind_key), 0) + 1
         kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
-        entry = edge_hosts[index % len(edge_hosts)]
+        # Keep a measured route on its tested entry, even when rankings change.
+        client = node.get("client")
+        entry = edge_hosts[client["edge_index"] if client else index % len(edge_hosts)]
         link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
         lines.append(f"{entry}#{sanitize_remark(f'{name}-{kind}-{counters[(code, kind_key)]:02d}')}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
@@ -1364,16 +1657,106 @@ def log_country_table(data: dict[str, Any]) -> None:
         )
 
 
-def atomic_write_text(path: str, text: str) -> None:
+def stage_text(path: str, text: str) -> str:
+    """Prepare a unique same-directory file; never follow predictable temp links."""
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
-    temp_path = f"{path}.tmp-{os.getpid()}"
-    with open(temp_path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(text)
-    os.replace(temp_path, path)
+    fd, temp_path = tempfile.mkstemp(prefix=".gate-stage-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return temp_path
+    except BaseException:
+        os.unlink(temp_path)
+        raise
 
 
-def write_outputs(data: dict[str, Any], cfg: Config, nodes_text: str) -> tuple[str, str, str]:
+def atomic_write_text(path: str, text: str) -> None:
+    temp_path = stage_text(path, text)
+    try:
+        os.replace(temp_path, path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def _save_history(path, history, *, required=False):
+    """Bound private scheduling history independently from the public snapshot."""
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        encoded = json.dumps({"version": 1, "nodes": history}, separators=(",", ":"))
+        if len(encoded) > MAX_HISTORY_BYTES:
+            rows = sorted(history.items(), key=lambda kv: kv[1]["last_seen"], reverse=True)
+            while len(encoded) > MAX_HISTORY_BYTES and rows:
+                rows = rows[: len(rows) * 9 // 10]
+                encoded = json.dumps({"version": 1, "nodes": dict(rows)}, separators=(",", ":"))
+            log("HISTORY", f"已按私有快照容量保留最近 {len(rows)} 条记录")
+        atomic_write_text(path, encoded)
+    except OSError as exc:
+        if required:
+            die("HISTORY", "私有调度历史保存失败，保留旧订阅")
+        log("HISTORY", f"调度历史保存失败（{type(exc).__name__}）")
+
+
+def replace_output_set(items: list[tuple[str, str]]) -> None:
+    """Stage all outputs first, and roll back completed replacements on I/O failure.
+
+    Requires a single publisher. This is not a crash-atomic multi-file transaction.
+    """
+    staged: dict[str, str] = {}
+    backups: dict[str, str] = {}
+    replaced: list[str] = []
+    retain_backups = False
+    try:
+        for path, text in items:
+            if os.path.lexists(path) and (os.path.islink(path) or not os.path.isfile(path)):
+                raise OSError("output is not a regular file")
+            staged[path] = stage_text(path, text)
+            if os.path.exists(path):
+                fd, backup = tempfile.mkstemp(prefix=".gate-backup-", dir=os.path.dirname(os.path.abspath(path)))
+                os.close(fd)
+                backups[path] = backup
+                shutil.copy2(path, backup)
+        try:
+            for path, _ in items:
+                os.replace(staged[path], path)
+                replaced.append(path)
+        except BaseException:
+            try:
+                for path in reversed(replaced):
+                    if path in backups:
+                        os.replace(backups[path], path)
+                    else:
+                        os.unlink(path)
+            except OSError as exc:
+                retain_backups = True
+                raise OSError("output rollback failed; do not publish; backup files retained") from exc
+            raise
+    finally:
+        for temp_path in staged.values():
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+        if not retain_backups:
+            for temp_path in backups.values():
+                if os.path.exists(temp_path):
+                    os.unlink(temp_path)
+
+
+def output_evidence(cfg):
+    enabled = os.environ.get("GATE_LOCAL_OUTPUT_BINDING", "").strip()
+    if not enabled:
+        return None
+    path = os.environ.get("GATE_SHADOW_JOURNAL", "").strip()
+    if enabled != "true" or not path or not os.environ.get("GATE_LOCAL_OUTPUT_JOURNAL", "").strip():
+        raise ValueError("local output binding requires both private journals")
+    return gate_output_binding.manifest(ObservationJournal(path, cfg.public_dir), scope_for(cfg))
+
+
+def write_outputs(
+    data: dict[str, Any], cfg: Config, nodes_text: str, *, expected_snapshot=None, expected_evidence=None
+) -> tuple[str, str, str]:
     if not nodes_text.strip():
         die("RESULT", "订阅为空，本次不发布（保留上一次产物）")
     os.makedirs(cfg.public_dir, exist_ok=True)
@@ -1393,9 +1776,21 @@ def write_outputs(data: dict[str, Any], cfg: Config, nodes_text: str) -> tuple[s
             ".then(d=>out.textContent=JSON.stringify(d.stats,null,2))"
             ".catch(e=>out.textContent='加载失败: '+e)</script></html>"
         )
-    atomic_write_text(data_path, serialized_data)
-    atomic_write_text(html_path, html)
-    atomic_write_text(nodes_path, nodes_text)
+    items = [(data_path, serialized_data), (html_path, html), (nodes_path, nodes_text)]
+    output_journal = os.environ.get("GATE_LOCAL_OUTPUT_JOURNAL", "").strip()
+    evidence = output_evidence(cfg)
+    if expected_evidence is not None and evidence != expected_evidence:
+        raise JournalError("observation version changed before publication")
+    if output_journal:
+        gate_output_journal.publish(
+            output_journal,
+            cfg.public_dir,
+            items,
+            evidence=evidence,
+            **({"expected_snapshot": expected_snapshot} if expected_snapshot is not None else {}),
+        )
+    else:
+        replace_output_set(items)
     return data_path, html_path, nodes_path
 
 
@@ -1447,7 +1842,9 @@ def write_step_summary(data: dict[str, Any], nodes_count: int | None, cfg: Confi
             rows.append(f"| {label}（{code}）| {group['count']} | {group['residential']} |\n")
     mismatch = stats.get("country_mismatch", 0)
     if mismatch:
-        rows.append(f"\n登记国家与实测出口国家不一致的节点：{mismatch} 个（GROUP_BY={data.get('group_by', 'registered')}）\n")
+        rows.append(
+            f"\n登记国家与实测出口国家不一致的节点：{mismatch} 个（GROUP_BY={data.get('group_by', 'registered')}）\n"
+        )
     reasons = stats.get("fail_reasons") or {}
     if reasons:
         rows.append("\n**失败原因 Top**\n\n| 原因 | 数量 |\n| :--- | ---: |\n")
@@ -1470,18 +1867,115 @@ def main(*, check_config: bool = False) -> None:
     except ConfigError as exc:
         die("配置", str(exc))
 
+    try:
+        _env_int("GATE_DAILY_REQUEST_LIMIT", 1000, minimum=1, maximum=1000)
+        min_publish_lines = _env_int("GATE_MIN_PUBLISH_LINES", 1, minimum=1, maximum=5000)
+        if cfg.deadline_s > 1800 or cfg.check_timeout > 120:
+            raise ConfigError("预算保护要求 CHECK_DEADLINE ≤ 1800 且 CHECK_TIMEOUT ≤ 120")
+    except ConfigError as exc:
+        die("配置", str(exc))
+
+    # Restore only previously committed bytes before opening live evidence.
+    # A missing or damaged observation DB must not strand mixed output files.
+    # The usual preflight below still requires the live evidence manifest.
+    if os.environ.get("GATE_LOCAL_OUTPUT_BINDING", "").strip() == "true":
+        try:
+            recovery_path = os.environ.get("GATE_LOCAL_OUTPUT_JOURNAL", "").strip()
+            if not recovery_path or not os.environ.get("GATE_SHADOW_JOURNAL", "").strip():
+                raise ValueError("both private journal paths required")
+            restored = gate_output_journal.recover_bound_snapshot(
+                recovery_path, cfg.public_dir, scope_for(cfg), repair=not check_config
+            )
+            if restored:
+                log("OUTPUT", "已恢复上一完整发布快照；当前可用性未经确认，仍需核验观测证据")
+        except (OSError, ValueError, sqlite3.Error, RecursionError):
+            die("OUTPUT", "本地快照恢复不可核验；零检测请求，不批准新发布")
+
+    try:
+        client_evidence = gate_quality.load_evidence(
+            os.environ.get("GATE_CLIENT_EVIDENCE", "").strip(), cfg.public_dir, scope_for(cfg)
+        )
+    except (OSError, ValueError):
+        die("配置", "客户端测量文件不符合当前环境；不发检测请求，不覆盖旧订阅")
+
+    catalog_path = os.environ.get("GATE_EXIT_CATALOG", "").strip()
+    catalog = None
+    if catalog_path:
+        try:
+            if cfg.check_backend != "edgetunnel":
+                raise ValueError("catalog requires native backend")
+            catalog = load_catalog(catalog_path, cfg.public_dir)
+        except (OSError, ValueError, OverflowError, RecursionError):
+            die("配置", "出口属性目录无效；不发检测请求，不覆盖旧订阅")
+
+    journal = None
+    journal_path = os.environ.get("GATE_SHADOW_JOURNAL", "").strip()
+    if journal_path:
+        try:
+            if os.environ.get("GITHUB_ACTIONS") == "true" and not gate_staging.allowed(journal_path):
+                raise JournalError("local journal is not a cloud authority")
+            journal = ObservationJournal(journal_path, cfg.public_dir)
+        except (OSError, ValueError, sqlite3.Error):
+            die("JOURNAL", "旁路观测记录不可用；不发检测请求，不覆盖旧订阅")
+
+    publish_policy = None
+    raw_policy = os.environ.get("GATE_EXPERIMENTAL_PUBLISH_GUARD", "").strip()
+    if raw_policy:
+        try:
+            if journal is None:
+                raise JournalError("experimental guard requires private local journal")
+            publish_policy = parse_policy(raw_policy)
+            journal.snapshot(scope_for(cfg), verify_integrity=True)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            die("JOURNAL", "实验发布保护配置无效；零检测请求，不覆盖旧订阅")
+
+    shadow_membership = os.environ.get("GATE_SHADOW_MEMBERSHIP", "").strip()
+    if shadow_membership:
+        try:
+            if shadow_membership != "true" or publish_policy is None or journal is None:
+                raise JournalError("membership audit requires local experimental guard")
+            gate_member_shadow.read(journal, scope_for(cfg), publish_policy, as_of=time.time())
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            die("JOURNAL", "成员审计不可用；零检测请求，不覆盖旧订阅")
+
+    output_journal = os.environ.get("GATE_LOCAL_OUTPUT_JOURNAL", "").strip()
+    if output_journal or os.environ.get("GATE_LOCAL_OUTPUT_BINDING", "").strip():
+        try:
+            evidence = output_evidence(cfg)
+            recovered = gate_output_journal.preflight(
+                output_journal, cfg.public_dir, repair=not check_config, evidence=evidence
+            )
+            if recovered:
+                log("OUTPUT", "已恢复中断的本地发布事务")
+        except (OSError, ValueError, sqlite3.Error):
+            die("OUTPUT", "本地发布事务不可核验；零检测请求，不覆盖旧订阅")
+
+    pool_mode = os.environ.get("GATE_EXPERIMENTAL_PERSISTENT_POOL", "").strip()
+    if pool_mode:
+        if (
+            pool_mode != "true"
+            or not shadow_membership
+            or publish_policy is None
+            or not output_journal
+            or os.environ.get("GATE_LOCAL_OUTPUT_BINDING") != "true"
+        ):
+            die("JOURNAL", "持久成员实验要求状态审计及绑定发布事务；零检测请求")
     if check_config:
         if not Path(cfg.template_html).is_file():
             die("配置", "缺少仪表盘模板 web/index.html")
         limit = f"{cfg.effective_request_limit} 次"
         log("配置自检", f"检测地址格式通过；实际运行时每轮最多送检：{limit}。")
+        log("配置自检", f"检测模式：{cfg.check_backend}；国家分组：{cfg.group_by}")
         log("配置自检", f"MAX_PUBLISH_TOTAL={cfg.max_publish_total}（0 表示不限量）。")
         log("配置自检", "本次检测请求 0 次。服务连通性和 Secret 指向的实际服务需在线确认。")
         return
 
     fetch_session = make_session(pool_size=4)
     check_session = make_session(pool_size=cfg.concurrency, retries=0)
-    log("CONFIG", f"并发 {cfg.concurrency}, 单节点超时 {cfg.check_timeout}s, 整体截止 {cfg.deadline_s}s, 分组方式 {cfg.group_by}")
+    log(
+        "CONFIG",
+        f"并发 {cfg.concurrency}, 单节点超时 {cfg.check_timeout}s, 整体截止 {cfg.deadline_s}s, 分组方式 {cfg.group_by}",
+    )
 
     try:
         rows, sstp_nodes, source = collect_sstp_nodes(cfg, fetch_session)
@@ -1497,26 +1991,168 @@ def main(*, check_config: bool = False) -> None:
     extra_443 = len(candidates) - len(original_nodes)
     unique_nodes = prioritize(candidates)
     deduped_count = len(unique_nodes)
-    unique_nodes = unique_nodes[: cfg.effective_request_limit]
+    # Keep the entire candidate pool for incremental exploration; only legacy truncates here.
+    if not cfg.incremental:
+        unique_nodes = unique_nodes[: cfg.effective_request_limit]
+    history = {}
+    if cfg.incremental and cfg.history_file:
+        try:
+            history = load_history(cfg.history_file)
+        except (OSError, ValueError):
+            log("HISTORY", "历史记录不可用；从无历史探索开始")
 
-    log("VPN GATE", f"原始节点 {raw_count}, SSTP {sstp_count}, 新增 443 候选 {extra_443}, 去重后 {deduped_count}, 实际送检 {len(unique_nodes)}")
-    log("CLOUDFLARE WORKER", f"计划检测: {len(unique_nodes)}，本轮请求预算 {cfg.effective_request_limit}")
+    log(
+        "VPN GATE",
+        f"原始节点 {raw_count}, SSTP {sstp_count}, 新增 443 候选 {extra_443}, 去重后 {deduped_count}, 候选池 {len(unique_nodes)}",
+    )
+    log(
+        "CLOUDFLARE WORKER",
+        f"计划检测上限: {min(len(unique_nodes), cfg.effective_request_limit)}，本轮请求预算 {cfg.effective_request_limit}",
+    )
 
+    login_cost = int(cfg.check_backend == "edgetunnel")
+    reservation_started = time.time()
+    reservation_monotonic = time.monotonic()
+    try:
+        daily_limit = _env_int("GATE_DAILY_REQUEST_LIMIT", 1000, minimum=1, maximum=1000)
+        ledger_mode = os.environ.get("GATE_BUDGET_BACKEND", "auto")
+        if ledger_mode not in ("auto", "git", "local") or (
+            os.environ.get("GITHUB_ACTIONS") == "true" and ledger_mode == "local"
+        ):
+            raise BudgetError("invalid budget backend")
+        if os.environ.get("GITHUB_ACTIONS") == "true" or ledger_mode == "git":
+            store = GitStore(REPO_DIR, init=os.environ.get("GATE_INIT_BUDGET") == "true")
+        else:
+            default_path = (
+                str(Path(cfg.history_file).with_name(".gate-budget.sqlite"))
+                if cfg.history_file
+                else os.path.join(REPO_DIR, ".gate-budget.sqlite")
+            )
+            budget_path = Path(os.environ.get("GATE_BUDGET_FILE", default_path)).resolve()
+            if budget_path.is_relative_to(Path(cfg.public_dir).resolve()):
+                raise BudgetError("budget file must be outside public directory")
+            store = LocalStore(budget_path)
+        budget = configured_budget(store, daily_limit, cfg.public_dir)
+        requested = min(len(unique_nodes), cfg.effective_request_limit) + login_cost
+        lease, allowance, budget_status = budget.reserve(
+            requested,
+            minimum=1 + login_cost,
+            **({"pace_seconds": cfg.pace_minutes * 60, "split_pace": cfg.split_pace} if cfg.incremental else {}),
+        )
+        if not lease:
+            die("BUDGET", f"{budget_status}；本轮零检测请求，不覆盖旧订阅")
+        cfg = replace(cfg, probe_epoch=budget.probe_epoch)
+        paired = os.environ.get("GATE_PAIRED_TRIAL") == "true"
+        if paired:
+            from gate_trial import choose_pair, cohort_sha256
+
+            cohort = cohort_sha256(unique_nodes)
+            unique_nodes, baseline, candidate = choose_pair(
+                unique_nodes, history, allowance - login_cost, cfg.probe_epoch, time.time(), scope_for(cfg)
+            )
+            if not unique_nodes:
+                budget.finish(lease, 0)
+                die("TRIAL", "样本不足，不发出检测请求")
+        elif cfg.incremental:
+            unique_nodes = plan(
+                unique_nodes, history, allowance - login_cost, cfg.probe_epoch, time.time(), scope_for(cfg)
+            )
+        else:
+            unique_nodes = unique_nodes[: allowance - login_cost]
+        log("BUDGET", f"已持久化预留 {allowance} 次（含登录 {login_cost}）；计划送检 {len(unique_nodes)}")
+    except (BudgetError, ConfigError):
+        die("BUDGET", "预算账本不可用或配置无效；本轮零检测请求，不覆盖旧订阅")
+
+    if cfg.check_backend == "edgetunnel":
+        # Admin credentials/cookies must not be sent via the unrelated fetch session.
+        check_session.trust_env = False
+    check_session = ReservedSession(check_session, allowance, reservation_started, reservation_monotonic)
+    if cfg.check_backend == "edgetunnel":
+        try:
+            login_edgetunnel(check_session, cfg)
+        except ConfigError as exc:
+            try:
+                budget.finish(lease, login_cost, cooldown=3600)
+            except BudgetError:
+                pass
+            die("CLOUDFLARE WORKER", str(exc))
+        log("CLOUDFLARE WORKER", "管理员登录成功；额外 1 次登录请求。")
     check_started = time.time()
-    results, timed_out = check_all(unique_nodes, check_session, cfg)
+    try:
+        results, timed_out = check_all(unique_nodes, check_session, cfg)
+    finally:
+        check_session.seal()
     elapsed = time.time() - check_started
 
     success = [r for r in results if r.get("success")]
     failed = [r for r in results if not r.get("success")]
     worker_errors = [r for r in failed if r.get("worker_error")]
 
-    log("CLOUDFLARE WORKER", f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, 用时 {elapsed:.1f}s")
+    log(
+        "CLOUDFLARE WORKER",
+        f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, 用时 {elapsed:.1f}s",
+    )
     for reason, count in summarize_failures(results).items():
         log("CLOUDFLARE WORKER", f"  失败原因: {reason} × {count}")
 
+    # Bill the union. Only the experimental arm trains its planner and journal.
+    union_stops = {r.get("failure_code") for r in results} & STOP_FAILURE_CODES
+    union_submitted = sum(1 for r in results if r.get("request_submitted"))
+    trial_summary = None
+    if paired:
+        from gate_trial import summarize_pair
+
+        trial_summary = summarize_pair(baseline, candidate, results)
+        trial_summary.update(
+            cohort=cohort,
+            run=os.environ.get("GITHUB_RUN_ID", ""),
+            at=int(time.time()),
+            backend=cfg.check_backend,
+            duration_s=round(elapsed, 3),
+        )
+        selected_keys = {(n.host, n.port, n.ip) for n in candidate}
+        results = [r for r in results if (r["host"], r["port"], r["ip"]) in selected_keys]
+        unique_nodes = candidate
+        success = [r for r in results if r.get("success")]
+        failed = [r for r in results if not r.get("success")]
+    journal_failed = False
+    observation_stamp = None
+    if journal is not None:
+        try:
+            observation_stamp = time.time()
+            journal.record(uuid.uuid4().hex, scope_for(cfg), observation_stamp, results)
+        except (OSError, ValueError, sqlite3.Error):
+            journal_failed = True
+            log("JOURNAL", "旁路观测保存失败；仍结算预算，不发布新订阅")
+
     submitted = sum(1 for result in results if result.get("request_submitted"))
     log("CLOUDFLARE WORKER", f"已提交 {submitted}，未提交 {len(results) - submitted}")
-    stop_codes = {r.get("failure_code") for r in results} & STOP_FAILURE_CODES
+    stop_codes = union_stops
+    cooldown = 3600 if stop_codes - {"node_failure_circuit"} else (600 if stop_codes else 0)
+    try:
+        settled = max(union_submitted + login_cost, check_session.attempts)
+        charged = budget.finish(lease, settled, cooldown=cooldown)
+        log("BUDGET", f"本轮请求上界 {settled}；滚动保护窗口已用 {charged}/{daily_limit}")
+    except BudgetError:
+        die("BUDGET", "预算结算失败；预留额度保留，不覆盖旧订阅")
+    if trial_summary is not None:
+        trial_summary.update(charged=settled, send_attempts=check_session.attempts, ledger_total=charged)
+        Path("trial-summary.json").write_text(json.dumps(trial_summary, sort_keys=True), encoding="utf8")
+    if journal_failed:
+        die("JOURNAL", "观测保存失败；不覆盖旧订阅")
+    if shadow_membership:
+        try:
+            counts = gate_member_shadow.update(
+                journal, scope_for(cfg), publish_policy, as_of=observation_stamp, results=results
+            )
+            log("JOURNAL", f"私有成员审计（不影响订阅）: {counts}")
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            die("JOURNAL", "成员审计失败；预算已结算，不覆盖旧订阅")
+    elif journal is not None and cfg.incremental and cfg.history_file:
+        try:
+            journal.snapshot(scope_for(cfg), verify_integrity=True)
+        except (OSError, ValueError, sqlite3.Error):
+            die("JOURNAL", "观测回读校验失败；不保存调度历史，不覆盖旧订阅")
     ratio = len(success) / len(unique_nodes) if unique_nodes else 0.0
     reason = ""
     if stop_codes:
@@ -1525,25 +2161,62 @@ def main(*, check_config: bool = False) -> None:
         reason = "整轮检测未在截止时间内完成"
     elif not success:
         reason = "本轮没有成功检测结果"
-    elif len(worker_errors) / max(1, submitted) > cfg.max_worker_error_ratio:
+    elif len(worker_errors) / max(1, union_submitted) > cfg.max_worker_error_ratio:
         reason = "检测服务异常比例超过发布保护阈值"
     elif ratio < cfg.min_success_ratio:
         reason = f"检测成功率 {ratio:.1%} 低于阈值 {cfg.min_success_ratio:.1%}"
     if reason:
+        # A failed publication must not erase definite endpoint observations.
+        # Do not learn from service failures, incomplete rounds or ambiguous errors.
+        # History is private scheduling evidence only; public bytes stay untouched.
+        if (
+            cfg.incremental
+            and cfg.history_file
+            and not timed_out
+            and not worker_errors
+            and not (stop_codes - {"node_failure_circuit"})
+        ):
+            definite = [
+                r
+                for r in results
+                if r.get("request_submitted") is True
+                and (
+                    r.get("success") is True
+                    or r.get("failure_code") in {"reported_timeout", "reported_handshake", "check_failed"}
+                )
+            ]
+            if definite:
+                history = record_history(history, definite, scope=scope_for(cfg))
+                _save_history(cfg.history_file, history)
         data = build_outputs(results, raw_count, sstp_count, source, time.time() - started, timed_out, cfg.group_by)
         data["stats"].update(extra_443_candidates=extra_443, unique_candidates=deduped_count)
         write_step_summary(data, None, cfg, reason)
         die("RESULT", reason + "；本次不发布（保留上一次产物）")
 
-    history = {}
     if cfg.history_file:
-        try:
-            history = load_history(cfg.history_file)
-        except (OSError, ValueError) as exc:
-            log("HISTORY", f"历史记录读取失败（{type(exc).__name__}），本轮从空历史开始")
-        history = record_history(history, results)
+        if not cfg.incremental:
+            try:
+                history = load_history(cfg.history_file)
+            except (OSError, ValueError) as exc:
+                log("HISTORY", f"历史记录读取失败（{type(exc).__name__}），本轮从空历史开始")
+        history = record_history(history, results, scope=scope_for(cfg) if cfg.incremental else None)
         log("HISTORY", f"保留 {len(history)} 个端点的近期检测历史")
+        # A cold-start veto still needs the next planner to revisit positive observations.
+        if cfg.incremental:
+            _save_history(cfg.history_file, history, required=True)
 
+    metadata_counts = None
+    if cfg.check_backend == "edgetunnel":
+        for row in success:
+            row["exit_observation"] = "worker_trace_only"
+            row["client_exit_verified"] = False
+        if catalog is not None:
+            metadata_counts = enrich_native(results, catalog, classify_network, clean_text)
+
+    # Without a private route report no metadata lookup is needed before the publication guard.
+    measured_edges = get_combined_edge_hosts(cfg, fetch_session) if client_evidence else None
+    if not pool_mode:
+        gate_quality.annotate(success, client_evidence, measured_edges, time.time())
     data = build_outputs(
         results=results,
         raw_count=raw_count,
@@ -1557,7 +2230,91 @@ def main(*, check_config: bool = False) -> None:
     data["stats"]["extra_443_candidates"] = extra_443
     data["stats"]["unique_candidates"] = deduped_count
     data["stats"]["request_budget"] = cfg.effective_request_limit
-    edge_hosts = get_combined_edge_hosts(cfg, fetch_session)
+    # A snapshot of the local send boundary and ledger only. No provider telemetry inferred.
+    data["budget_snapshot"] = {
+        "limit": daily_limit,
+        "window_seconds": WINDOW + budget.expiry_margin,
+        "charged": charged,
+        "remaining": max(0, daily_limit - charged),
+        "run_reserved": allowance,
+        "run_charged": settled,
+        "run_attempts": check_session.attempts,
+        "provider_requests": None,
+        "provider_cpu_exceeded": None,
+    }
+    data["check_backend"] = cfg.check_backend
+    if metadata_counts is not None:
+        data["stats"]["exit_metadata_catalog"] = metadata_counts
+    if cfg.incremental:
+        data["stats"]["incremental"] = True
+        data["stats"]["history_reused_as_results"] = 0
+        data["stats"]["pace_minutes"] = cfg.pace_minutes
+    expected_snapshot = None
+    expected_evidence = None
+    if pool_mode:
+        try:
+            expected_evidence = output_evidence(cfg)
+            previous, expected_snapshot, linked = gate_output_journal.committed_snapshot(
+                output_journal, cfg.public_dir, evidence=expected_evidence
+            )
+            pool, context, old_keys, current_keys, retained_keys = gate_member_shadow.publication_members(
+                journal,
+                scope_for(cfg),
+                publish_policy,
+                as_of=time.time(),
+                stamp=observation_stamp,
+                results=results,
+                previous=previous[0],
+                linked=linked,
+                allow_fresh=os.environ.get("GATE_FRESH_TIER") == "true",
+            )
+            # Historical rows can carry stale client data. Recompute from the current report only.
+            gate_quality.annotate(pool, client_evidence, measured_edges, time.time())
+            # Render membership separately from current-run metrics.
+            pooled = build_outputs(pool, raw_count, sstp_count, source, time.time() - started, timed_out, cfg.group_by)
+            data["countries"] = pooled["countries"]
+            for key in ("countries", "residential_est", "datacenter_est", "unknown_est", "country_mismatch"):
+                data["stats"][key] = pooled["stats"][key]
+            data["pool"] = {"version": 1, "context": context}
+            data["stats"]["pool_eligible_current"] = len(current_keys)
+            data["stats"]["pool_eligible_retained"] = len(retained_keys)
+            chosen = [node for _, node in select_for_publish(data, cfg)]
+            from gate_observations import subject_identity
+
+            chosen_ids = {subject_identity(r) for r in chosen}
+            if not chosen:
+                log("JOURNAL", f"本轮初筛通过，待复检 {len(success)}。未通过发布审核。")
+                raise JournalError("no qualified pool members")
+            if not (chosen_ids & current_keys) and chosen_ids == old_keys:
+                reason = "没有已验证的新成员或成员变化；保留旧订阅，当前可用性未经确认"
+                write_step_summary(data, None, cfg, reason)
+                die("JOURNAL", reason)
+            data["stats"]["pool_published_retained"] = len(chosen_ids & retained_keys)
+            data["stats"]["pool_published_current"] = len(chosen_ids & current_keys)
+            for group in data["countries"].values():
+                for r in group["nodes"]:
+                    if r.get("pool_origin") == "retained":
+                        r["success"] = None
+            log("JOURNAL", f"实验成员池：本轮合格 {len(current_keys)}，历史合格 {len(retained_keys)}；历史非本轮成功")
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            die("JOURNAL", "持久成员证据不足或不可核验；旧订阅保持原状，当前可用性未经确认")
+    elif publish_policy is not None:
+        try:
+            counts, allowed = inspect_proposal(
+                journal,
+                scope_for(cfg),
+                [node for _, node in select_for_publish(data, cfg)],
+                as_of=time.time(),
+                policy=publish_policy,
+            )
+            log("JOURNAL", f"实验发布证据计数: {counts}；非实际可用性保证")
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            die("JOURNAL", "实验发布证据不可核验；旧订阅保持原状，当前可用性未经确认")
+        if not allowed:
+            reason = "实验发布证据不足；旧订阅当前可用性未经确认"
+            write_step_summary(data, None, cfg, reason)
+            die("JOURNAL", reason + "；不覆盖旧订阅")
+    edge_hosts = measured_edges or get_combined_edge_hosts(cfg, fetch_session)
     # 先生成并校验订阅内容，通过后才写任何文件，避免空订阅覆盖上一份结果
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
@@ -1566,7 +2323,13 @@ def main(*, check_config: bool = False) -> None:
         write_step_summary(data, None, cfg, reason)
         die("RESULT", reason + "；本次不发布（保留上一次产物）")
 
+    if nodes_count < min_publish_lines:
+        reason = f"本轮发布数量 {nodes_count} 低于配置下限 {min_publish_lines}"
+        write_step_summary(data, None, cfg, reason)
+        die("RESULT", reason + "；本次不发布（保留上一次产物，可能已过期）")
+
     record_publish_counts(data, cfg)
+    gate_quality.summarize(data, feeds=bool(pool_mode and os.environ.get("GATE_PRODUCTION_ENABLED") == "true"))
     if data["stats"]["published"] != nodes_count:
         reason = "发布统计与订阅行数不一致"
         write_step_summary(data, None, cfg, reason)
@@ -1593,14 +2356,18 @@ def main(*, check_config: bool = False) -> None:
     if load[5] > FREE_DAILY_REQUESTS * 0.3:
         log("RESULT", "[提示] 订阅条数偏多：建议设置 MAX_PUBLISH_TOTAL（如 20–30），并在客户端关闭整份订阅的自动测速。")
 
-    data_path, html_path, nodes_path = write_outputs(data, cfg, nodes_text)
-    if cfg.history_file:
-        try:
-            os.makedirs(os.path.dirname(os.path.abspath(cfg.history_file)), exist_ok=True)
-            atomic_write_text(cfg.history_file, json.dumps({"version": 1, "nodes": history}, separators=(",", ":")))
-        except OSError as exc:
-            log("HISTORY", f"历史记录保存失败（{type(exc).__name__}），本轮订阅仍已生成")
-    log("RESULT", f"可用节点 {data['stats']['success']}, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行")
+    data_path, html_path, nodes_path = write_outputs(
+        data,
+        cfg,
+        nodes_text,
+        **({"expected_snapshot": expected_snapshot, "expected_evidence": expected_evidence} if pool_mode else {}),
+    )
+    if cfg.history_file and not cfg.incremental:
+        _save_history(cfg.history_file, history)
+    log(
+        "RESULT",
+        f"可用节点 {data['stats']['success']}, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行",
+    )
     log("WEBSITE", f"生成 {data_path}")
     log("WEBSITE", f"生成 {html_path}")
     log("WEBSITE", f"生成 {nodes_path}")

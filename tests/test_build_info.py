@@ -11,4 +11,4 @@ def test_build_info(monkeypatch):
 def test_no_free_text_in_build(monkeypatch):
     monkeypatch.setenv("GITHUB_SHA", "not-a-commit")
     monkeypatch.setenv("GITHUB_RUN_ID", "invalid-data")
-    assert vpngate.build_info() == {"version": "1.2.7", "commit": "", "run_id": ""}
+    assert vpngate.build_info() == {"version": "1.2.8-beta.1", "commit": "", "run_id": ""}

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VPN Gate SSTP 节点检测 · 住宅/机房</title>
+  <title>VPN Gate SSTP · 订阅与质量</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -15,8 +15,21 @@
       line-height: 1.6;
     }
     .wrap { max-width: 1120px; margin: 0 auto; }
-    header { margin-bottom: 20px; }
-    h1 { font-size: 22px; margin: 0 0 6px; }
+    header { margin-bottom: 20px; border-left: 4px solid #0c7564; padding-left: 15px; }
+    h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: .02em; }
+    h2 { font-size: 16px; margin: 0; }
+    summary { cursor: pointer; font-weight: 600; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .row + .row { margin-top: 8px; }
+    .tier { font-size: 12px; color: #086052; background: #e7f6f2; border-radius: 4px; padding: 2px 6px; }
+    .warning { color: #9a3a04; }
+    .mainstat .stat:nth-child(-n+2) .v { color: #086052; }
+    select { padding: 7px; border: 1px solid #d0d7de; background: #fff; border-radius: 8px; color: inherit; }
+    .host, code { overflow-wrap: anywhere; }
+    .stat .v { font-variant-numeric: tabular-nums; }
+    #copy-all { color: white; background: #0c6b5b; border-color: #0c6b5b; }
+    .btn[download] { color: #075b9d; }
+    .measure { flex-basis: 100%; }
     .sub { color: #656d76; font-size: 13px; }
     .stats {
       display: grid;
@@ -136,26 +149,51 @@
 <body>
   <div class="wrap">
     <header>
-      <h1>VPN Gate SSTP 节点检测</h1>
+      <div class="row">
+        <h1 class="grow">VPN Gate SSTP · 订阅与质量</h1>
+        <a class="btn" href="https://github.com/ypl120403/gate/actions/workflows/gate-production.yml"
+           target="_blank" rel="noopener noreferrer">运行记录与管理 ↗</a>
+      </div>
       <div class="sub">
-        数据来自 VPN Gate（TCP/SSTP 端口），由 Cloudflare Worker 实测出口。
-        <span id="meta">加载中…</span>
+        <span id="meta">加载中…</span> · 此页只读，管理操作需通过 GitHub 身份与仓库权限验证。
       </div>
     </header>
 
-    <div class="stats" id="stats"></div>
     <div class="notice" id="freshness" role="status"></div>
-    <div class="notice" id="diagnostics" aria-live="polite"></div>
-    <p class="sub">Worker 响应时间反映检测服务耗时，与本机完整线路延迟不同。出口类型为估计结果。</p>
+    <div class="stats mainstat" id="stats"></div>
+    <details class="notice">
+      <summary>检测消耗及异常记录</summary>
+      <div class="stats" id="usage"></div>
+      <div id="budget"></div>
+      <div id="diagnostics" aria-live="polite"></div>
+    </details>
+    <div class="notice">
+      <div class="row">
+        <h2>订阅下载</h2>
+        <a class="btn" href="nodes.txt" download="nodes.txt">全部已发布节点</a>
+        <span id="region-mode" class="muted"></span>
+      </div>
+      <div class="row" id="feeds"></div>
+      <p id="fresh-tier" class="warning" hidden></p>
+      <p class="sub">同一节点可以属于多个分类。住宅及机房标签为估计，只有独立核验并匹配客户端出口的节点才进入住宅核验组。Worker 响应时间仅反映检测服务耗时。</p>
+      <details>
+        <summary>质量分级依据</summary>
+        <p>待复检（fresh）表示本轮 Worker 检测成功，当前观测窗口仅积累了一个独立成功时段，且没有已知失败。需要后续复检才有资格跨轮保留。初筛通过不能证明客户端已经连通或长期稳定。</p>
+        <p>客户端测量须绑定同一线路与入口。近 6 小时至少有 3 次对应实测，首字节时间中位数 ≤200 ms 归为低延迟，下载速度中位数 ≥30 Mbps 归为高速，出口 IP 全部匹配才标为出口一致。</p>
+        <p>高稳定要求近 7 天至少 10 次测量，跨度至少 24 小时、至少 3 个小时段有成功记录，成功率 ≥90%。综合优质要求高稳定、出口一致，且达到高速或低延迟标准。数据仅反映测量时的线路。</p>
+      </details>
+    </div>
 
     <div class="toolbar">
       <input id="search" type="search" placeholder="搜索主机 / 国家 / 运营商，例如 japan、ntt" />
+      <select id="quality" aria-label="按质量筛选"><option value="">全部质量分类</option></select>
+      <label class="sub"><input type="checkbox" id="published" style="min-width:0" />只看已发布</label>
       <button data-filter="all" class="active">全部</button>
       <button data-filter="residential">住宅</button>
       <button data-filter="datacenter">机房</button>
       <button data-filter="unknown">未识别</button>
-      <button id="copy-all">复制全部检测成功链接</button>
-      <a class="btn" href="nodes.txt" download="nodes.txt">下载 nodes.txt</a>
+      <button id="copy-all">复制筛选内已发布链接</button>
+      <button id="copy-success">复制列表内本轮成功链接</button>
       <button id="refresh">刷新</button>
     </div>
 
@@ -220,9 +258,21 @@
         var d = state.data;
         if (!d) return;
         var s = d.stats || {};
+        var q = d.quality || {}, counts = q.counts || {}, budget = d.budget_snapshot || {};
         var items = [
-          ['检测成功', s.success != null ? s.success : 0],
           ['实际发布', s.published != null ? s.published : '—'],
+          ['本轮 Worker 成功', s.success != null ? s.success : 0],
+          ['已发布 · 历史保留', s.pool_published_retained != null ? s.pool_published_retained : '—'],
+          ['已发布 · 客户端连通', counts.client || '未验证'],
+          ['已发布 · 出口一致', counts['exit-match'] || '未验证'],
+          ['账本剩余额度', budget.remaining == null ? '未知' : budget.remaining + ' / ' + budget.limit]
+        ];
+        var usage = [
+          ['本轮发送尝试', budget.run_attempts == null ? '未知' : budget.run_attempts],
+          ['本轮账本记入', budget.run_charged == null ? '未知' : budget.run_charged],
+          ['滚动账本占用', budget.charged == null ? '未知' : budget.charged],
+          ['Cloudflare 请求', '未知'],
+          ['CPU 超限', '未知'],
           ['国家/地区', s.countries != null ? s.countries : 0],
           ['住宅出口（估计）', s.residential_est != null ? s.residential_est : 0],
           ['机房出口（估计）', s.datacenter_est != null ? s.datacenter_est : 0],
@@ -239,6 +289,28 @@
         document.getElementById('stats').innerHTML = items.map(function (it) {
           return statCard(it[0], it[1]);
         }).join('');
+        document.getElementById('usage').innerHTML = usage.map(function (it) {
+          return statCard(it[0], it[1]);
+        }).join('');
+        document.getElementById('budget').textContent = '账本显示上次成功发布时的快照，含保守预留。发送尝试包括登录。未取得 Cloudflare 实际计费和 CPU 数据。';
+        document.getElementById('region-mode').textContent = d.group_by === 'exit' ? '按 Worker 出口优先分组，缺失时使用登记地' : '按节点登记地分组';
+        var freshTier = document.getElementById('fresh-tier');
+        freshTier.hidden = !counts.fresh;
+        freshTier.textContent = counts.fresh ? '包含 ' + counts.fresh + ' 个待复检节点（fresh）。它们通过了本轮初筛，尚无跨时段稳定性结论。' : '';
+        var labels = q.labels || {};
+        var picker = document.getElementById('quality'), choice = picker.value;
+        picker.innerHTML = '<option value="">全部质量分类</option>';
+        Object.keys(labels).forEach(function (key) {
+          picker.add(new Option(labels[key], key));
+        });
+        picker.value = Object.prototype.hasOwnProperty.call(labels, choice) ? choice : '';
+        document.getElementById('feeds').innerHTML = !q.feeds ? '' :
+          Object.keys(counts).sort().filter(function (key) {
+            return /^(?:[a-z-]+|country-[A-Z]{2})$/.test(key);
+          }).map(function (key) {
+            return '<a class="btn" download href="groups/' + key + '.txt">' +
+              esc(labels[key] || key.replace(/^country-/, '地区 ')) + ' · ' + esc(counts[key]) + '</a>';
+          }).join('');
         document.getElementById('meta').textContent =
           '最后更新：' + (d.generated_at || '未知') +
           '｜数据源：' + (d.source || '未知');
@@ -247,9 +319,8 @@
           (b.commit ? ' · ' + b.commit : '') + (b.run_id ? ' · Run ' + b.run_id : '');
         var reasons = s.fail_reasons || {};
         var reasonItems = Object.keys(reasons).map(function (key) { return key + ' × ' + reasons[key]; });
-        document.getElementById('diagnostics').textContent = '服务端检测成功不代表客户端可用。客户端可用率未采集。' +
-          (Number.isInteger(s.success) && Number.isInteger(s.published) && s.success >= s.published ?
-            '检测成功但未发布：' + (s.success - s.published) + '。' : '') +
+        document.getElementById('diagnostics').textContent = '服务端检测成功不代表客户端可用。' +
+          (q.client_rejected ? '因客户端失败或出口不一致排除 ' + q.client_rejected + ' 个。' : '') +
           '最近成功发布轮次的异常统计：' +
           (reasonItems.length ? reasonItems.join('；') : '无已记录异常') +
           '。未发布轮次请查看 GitHub Actions 日志与摘要。';
@@ -277,6 +348,9 @@
       }
 
       function nodeMatches(node, country) {
+        if (document.getElementById('published').checked && node.published !== true) return false;
+        var wanted = document.getElementById('quality').value;
+        if (wanted && (node.quality || []).indexOf(wanted) < 0) return false;
         if (state.filter !== 'all' && node.residential !== state.filter) return false;
         if (!state.keyword) return true;
         var text = [
@@ -297,7 +371,15 @@
 
         var html = '';
         var total = 0;
+        var allLinks = [];
+        var passed = new Set();
         groups.forEach(function (g) {
+          (g.nodes || []).forEach(function (n) {
+            if (n.success === true && n.pool_origin !== 'retained' &&
+                (!n.client || (n.client.latest_ok && n.client.exit_comparison !== 'mismatch'))) {
+              passed.add('sstp://vpn:vpn@' + n.host + ':' + n.port);
+            }
+          });
           var nodes = (g.nodes || []).filter(function (n) { return nodeMatches(n, g); });
           if (!nodes.length) return;
           total += nodes.length;
@@ -317,17 +399,34 @@
             var latency = n.latency_ms != null ? esc(n.latency_ms) + ' ms' : '—';
             var org = n.exit && n.exit.org ? esc(n.exit.org) : '';
             var exitCountry = n.exit && n.exit.country ? esc(n.exit.country) : '';
+            var tags = (n.quality || []).map(function (tag) {
+              return '<span class="tier">' + esc((d.quality.labels || {})[tag] || tag) + '</span>';
+            }).join('');
+            var c = n.client;
+            var status = '客户端未测量 · 出口未核验';
+            if (c) {
+              status = c.name + ' 近 7 天连通 ' + c.successes + '/' + c.attempts +
+                (c.latest_ok ? '' : ' · 最新一次失败') +
+                (c.exit_comparison === 'match' ? ' · 出口一致' : c.exit_comparison === 'mismatch' ? ' · 出口不符' : ' · 出口证据不足') +
+                (c.ttfb_p50_ms == null ? '' : ' · 首字节 P50 ' + c.ttfb_p50_ms + ' ms') +
+                (c.download_mbps_median == null ? '' : ' · 下载 P50 ' + c.download_mbps_median + ' Mbps') +
+                ' · 最近测量 ' + new Date(c.last_observed_at * 1000).toLocaleString();
+            }
+            var blocked = c && (!c.latest_ok || c.exit_comparison === 'mismatch');
+            if (n.published === true) allLinks.push('sstp://vpn:vpn@' + n.host + ':' + n.port);
             html += '<div class="node">' +
               '<span class="host">' + esc(n.host) + ':' + esc(n.port) + '</span>' +
               '<span class="pill ' + (n.residential === 'residential' ? 'res' : (n.residential === 'datacenter' ? 'dc' : '')) + '">' + kind + '</span>' +
               (n.published === true ? '<span class="pill">已入订阅</span>' :
                 (n.published === false ? '<span class="pill">未入订阅</span>' : '')) +
-              '<span class="muted">Worker ' + latency + '</span>' +
+              tags + '<span class="muted">Worker ' + latency + '</span>' +
+              (n.pool_origin === 'retained' ? '<span class="pill">历史保留，未确认当前可用</span>' : '') +
               (n.checked_at ? '<span class="muted">检测于 ' + esc(n.checked_at) + '</span>' : '') +
               (n.history_checks != null ? '<span class="muted">近期 ' + esc(n.history_successes) + '/' + esc(n.history_checks) + '</span>' : '') +
               (exitCountry ? '<span class="muted">出口 ' + exitCountry + '</span>' : '') +
               (org ? '<span class="muted grow">' + org + '</span>' : '<span class="grow"></span>') +
-              '<button class="copy" data-link="' + esc('sstp://vpn:vpn@' + n.host + ':' + n.port) + '">复制</button>' +
+              (blocked ? '' : '<button class="copy" data-link="' + esc('sstp://vpn:vpn@' + n.host + ':' + n.port) + '">复制</button>') +
+              '<span class="measure ' + (blocked ? 'warning' : 'muted') + '">' + esc(status) + '</span>' +
               '</div>';
           });
           html += '</section>';
@@ -344,15 +443,12 @@
           });
         });
 
-        var allLinks = [];
-        groups.forEach(function (g) {
-          (g.nodes || []).forEach(function (n) {
-            allLinks.push('sstp://vpn:vpn@' + n.host + ':' + n.port);
-          });
-        });
+        document.getElementById('copy-all').disabled = !allLinks.length;
         document.getElementById('copy-all').onclick = function () { copyText(allLinks.join('\n')); };
+        document.getElementById('copy-success').disabled = !passed.size;
+        document.getElementById('copy-success').onclick = function () { copyText(Array.from(passed).join('\n')); };
         document.getElementById('foot').textContent =
-          '当前显示 ' + total + ' 个节点；共 ' + allLinks.length + ' 个检测成功节点；实际发布数量以 nodes.txt 为准，每 5 分钟自动刷新。';
+          '当前显示 ' + total + ' 个节点，其中 ' + allLinks.length + ' 个已发布。每 5 分钟自动刷新。';
       }
 
       function load() {
@@ -382,6 +478,8 @@
           });
       }
 
+      document.getElementById('quality').addEventListener('change', render);
+      document.getElementById('published').addEventListener('change', render);
       document.getElementById('search').addEventListener('input', function (e) {
         state.keyword = String(e.target.value || '').trim().toLowerCase();
         render();

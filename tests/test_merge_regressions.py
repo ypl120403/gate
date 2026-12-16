@@ -13,7 +13,8 @@ def test_invalid_endpoint_hosts(raw):
 
 def test_endpoint_equivalent_spellings_are_deduplicated():
     assert vpngate.parse_edge_hosts("ABC.test,abc.test:443,2001:0db8::1,[2001:db8::1]:443") == [
-        "abc.test:443", "[2001:db8::1]:443"
+        "abc.test:443",
+        "[2001:db8::1]:443",
     ]
 
 
@@ -40,8 +41,16 @@ def test_domain_secret_accepts_complete_and_bare_addresses(monkeypatch, domain):
     assert vpngate.Config.load().worker_base == "https://fixture.invalid/check?sstp=vpn:vpn@"
 
 
-@pytest.mark.parametrize("value", ["ftp://fixture.invalid", "https://user@fixture.invalid", "https://fixture.invalid:99999",
-                                   "https://fixture.invalid/#frag", "https://a..test"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ftp://fixture.invalid",
+        "https://user@fixture.invalid",
+        "https://fixture.invalid:99999",
+        "https://fixture.invalid/#frag",
+        "https://a..test",
+    ],
+)
 def test_invalid_worker_urls(value):
     with pytest.raises(vpngate.ConfigError):
         vpngate.normalize_worker_base(value)
@@ -60,8 +69,10 @@ def test_flat_mirror_rows_with_host():
     assert flat == vpngate.parse_mirror_json({"servers": [row]})
 
 
-@pytest.mark.parametrize("raw,expected", [("20", 20), (12, 12), ("NaN", None), (float("inf"), None),
-                                          (-1, None), (True, None), (None, None), ([], None)])
+@pytest.mark.parametrize(
+    "raw,expected",
+    [("20", 20), (12, 12), ("NaN", None), (float("inf"), None), (-1, None), (True, None), (None, None), ([], None)],
+)
 def test_worker_latency_normalized(raw, expected):
     result = run_check({"success": True, "responseTime": raw})
     assert result["success"]
@@ -88,7 +99,9 @@ def test_dynamic_entries_are_used_first(monkeypatch):
     cfg = make_config(edge_hosts=("static.invalid:443", "duplicate.invalid:443"), edge_priority="api")
     monkeypatch.setattr(vpngate, "fetch_optimal_endpoints", lambda *_: ["api.invalid:443", "duplicate.invalid:443"])
     assert vpngate.get_combined_edge_hosts(cfg, object()) == [
-        "api.invalid:443", "duplicate.invalid:443", "static.invalid:443"
+        "api.invalid:443",
+        "duplicate.invalid:443",
+        "static.invalid:443",
     ]
 
 

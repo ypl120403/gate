@@ -20,16 +20,12 @@ def test_normalize_worker_full_url_kept():
 
 
 def test_normalize_worker_bare_host():
-    assert (
-        vpngate.normalize_worker_base("abc.workers.dev")
-        == "https://abc.workers.dev/check?sstp=vpn:vpn@"
-    )
+    assert vpngate.normalize_worker_base("abc.workers.dev") == "https://abc.workers.dev/check?sstp=vpn:vpn@"
 
 
 def test_normalize_worker_missing_query():
     assert (
-        vpngate.normalize_worker_base("https://abc.workers.dev/check")
-        == "https://abc.workers.dev/check?sstp=vpn:vpn@"
+        vpngate.normalize_worker_base("https://abc.workers.dev/check") == "https://abc.workers.dev/check?sstp=vpn:vpn@"
     )
 
 
@@ -223,10 +219,18 @@ def test_build_nodes_text_caps_and_formats():
 
 
 def test_build_nodes_text_sanitizes_remark_and_dedupes_links():
-    data = {"countries": {"XX": {"code": "XX", "name": "Bad#Name$X", "nodes": [
-        {"host": "a.opengw.net", "port": 443, "residential": "unknown", "latency_ms": 5},
-        {"host": "a.opengw.net", "port": 443, "residential": "unknown", "latency_ms": 5},
-    ]}}}
+    data = {
+        "countries": {
+            "XX": {
+                "code": "XX",
+                "name": "Bad#Name$X",
+                "nodes": [
+                    {"host": "a.opengw.net", "port": 443, "residential": "unknown", "latency_ms": 5},
+                    {"host": "a.opengw.net", "port": 443, "residential": "unknown", "latency_ms": 5},
+                ],
+            }
+        }
+    }
     cfg = make_config()
     text = vpngate.build_nodes_text(data, ["edge.example.com:443"], cfg)
     lines = text.strip().splitlines()
@@ -243,12 +247,36 @@ def test_build_nodes_text_requires_edge_pool():
 
 def test_build_outputs_stats_and_country_grouping():
     results = [
-        {"host": "a.opengw.net", "port": 443, "success": True, "country": "Japan", "country_code": "JP",
-         "residential": "residential", "latency_ms": 40, "worker_error": False},
-        {"host": "b.opengw.net", "port": 443, "success": True, "country": "Japan", "country_code": "JP",
-         "residential": "datacenter", "latency_ms": 10, "worker_error": False},
-        {"host": "c.opengw.net", "port": 443, "success": False, "country": "Japan", "country_code": "JP",
-         "residential": "unknown", "latency_ms": None, "worker_error": True},
+        {
+            "host": "a.opengw.net",
+            "port": 443,
+            "success": True,
+            "country": "Japan",
+            "country_code": "JP",
+            "residential": "residential",
+            "latency_ms": 40,
+            "worker_error": False,
+        },
+        {
+            "host": "b.opengw.net",
+            "port": 443,
+            "success": True,
+            "country": "Japan",
+            "country_code": "JP",
+            "residential": "datacenter",
+            "latency_ms": 10,
+            "worker_error": False,
+        },
+        {
+            "host": "c.opengw.net",
+            "port": 443,
+            "success": False,
+            "country": "Japan",
+            "country_code": "JP",
+            "residential": "unknown",
+            "latency_ms": None,
+            "worker_error": True,
+        },
     ]
     data = vpngate.build_outputs(
         results=results,
@@ -316,8 +344,9 @@ def test_check_one_does_not_treat_falsey_strings_as_success(value):
 
 
 def test_check_one_accepts_true_and_numeric_asn():
-    result = run_check({"success": True, "exit": {"ip": "1.2.3.4", "country_code": "JP", "asn": 2516,
-                                                 "is_datacenter": False}})
+    result = run_check(
+        {"success": True, "exit": {"ip": "1.2.3.4", "country_code": "JP", "asn": 2516, "is_datacenter": False}}
+    )
     assert result["success"] is True
     assert result["exit"]["asn"] == 2516
     assert result["residential"] == "unknown"
@@ -368,9 +397,19 @@ def test_quota_zero_means_unlimited():
 
 
 def test_unknown_nodes_have_an_independent_quota():
-    data = {"countries": {"JP": {"code": "JP", "name": "日本", "count": 3, "nodes": [
-        {"host": f"h{i}.opengw.net", "port": 443, "residential": "unknown", "latency_ms": i} for i in range(3)
-    ]}}}
+    data = {
+        "countries": {
+            "JP": {
+                "code": "JP",
+                "name": "日本",
+                "count": 3,
+                "nodes": [
+                    {"host": f"h{i}.opengw.net", "port": 443, "residential": "unknown", "latency_ms": i}
+                    for i in range(3)
+                ],
+            }
+        }
+    }
     cfg = make_config(max_residential_per_country=20, max_datacenter_per_country=2)
     assert len(vpngate.select_for_publish(data, cfg)) == 3
     limited = make_config(max_unknown_per_country=2)
@@ -378,9 +417,17 @@ def test_unknown_nodes_have_an_independent_quota():
 
 
 def exit_result(host, registered, exit_code):
-    return {"host": host, "port": 443, "success": True, "country": "Japan", "country_code": registered,
-            "exit": {"country_code": exit_code, "country": "United States"}, "residential": "residential",
-            "latency_ms": 10, "worker_error": False}
+    return {
+        "host": host,
+        "port": 443,
+        "success": True,
+        "country": "Japan",
+        "country_code": registered,
+        "exit": {"country_code": exit_code, "country": "United States"},
+        "residential": "residential",
+        "latency_ms": 10,
+        "worker_error": False,
+    }
 
 
 def test_group_by_exit_uses_measured_country_and_counts_mismatch():

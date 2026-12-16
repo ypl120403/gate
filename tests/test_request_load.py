@@ -15,8 +15,11 @@ def node(host, port=443, kind="residential", latency=10, **extra):
 
 
 def countries(**groups):
-    return {"countries": {code: {"code": code, "name": code, "count": len(nodes), "nodes": nodes}
-                          for code, nodes in groups.items()}}
+    return {
+        "countries": {
+            code: {"code": code, "name": code, "count": len(nodes), "nodes": nodes} for code, nodes in groups.items()
+        }
+    }
 
 
 def hosts(data, cfg):
@@ -35,8 +38,13 @@ def test_same_host_prefers_lower_latency_over_port():
 
 
 def test_skipped_duplicate_does_not_consume_quota():
-    data = countries(KR=[node("a.opengw.net", 443, latency=1), node("a.opengw.net", 8443, latency=2),
-                         node("b.opengw.net", 443, latency=3)])
+    data = countries(
+        KR=[
+            node("a.opengw.net", 443, latency=1),
+            node("a.opengw.net", 8443, latency=2),
+            node("b.opengw.net", 443, latency=3),
+        ]
+    )
     assert len(hosts(data, make_config(max_residential_per_country=2))) == 2
 
 
@@ -63,9 +71,15 @@ def test_total_cap_zero_means_unlimited_and_large_cap_changes_nothing():
 
 def test_cap_applies_to_nodes_text_and_published_counts():
     data = vpngate.build_outputs(
-        results=[{**node(f"h{i}.opengw.net", latency=i), "country_code": "KR", "country": "Korea",
-                  "worker_error": False} for i in range(10)],
-        raw_count=10, sstp_count=10, source="x", duration_s=1.0, timed_out=0,
+        results=[
+            {**node(f"h{i}.opengw.net", latency=i), "country_code": "KR", "country": "Korea", "worker_error": False}
+            for i in range(10)
+        ],
+        raw_count=10,
+        sstp_count=10,
+        source="x",
+        duration_s=1.0,
+        timed_out=0,
     )
     cfg = make_config(max_publish_total=4, max_residential_per_country=0)
     text = vpngate.build_nodes_text(data, ["e.invalid:443"], cfg)
@@ -95,15 +109,16 @@ def test_max_publish_total_config(monkeypatch):
 
 
 def test_workflow_defaults_to_a_bounded_subscription():
-    workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "check.yml"
+    workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "gate-production.yml"
     text = workflow.read_text(encoding="utf-8")
     assert "MAX_PUBLISH_TOTAL: ${{ vars.MAX_PUBLISH_TOTAL || '30' }}" in text
 
 
 def test_cross_group_duplicate_uses_existing_rank_before_group_quota():
-    data = countries(KR=[node("same.opengw.net", latency=800), node("b.opengw.net", latency=100),
-                         node("c.opengw.net", latency=100)],
-                     JP=[node("same.opengw.net", latency=10)])
+    data = countries(
+        KR=[node("same.opengw.net", latency=800), node("b.opengw.net", latency=100), node("c.opengw.net", latency=100)],
+        JP=[node("same.opengw.net", latency=10)],
+    )
     chosen = vpngate.select_for_publish(data, make_config(max_publish_total=1))
     assert len(chosen) == 1
     assert chosen[0][0] == "JP"

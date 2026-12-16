@@ -22,3 +22,15 @@ Thumbs.db
 *.tmp-*
 .tmp_*
 pytest-of-*/
+
+.gate-budget.sqlite*
+
+private-measure*.json
+
+private-decision*.json
+
+# Local shadow observation journal (keep outside repository)
+.gate-observations.sqlite*
+
+# Private local publication transaction store (keep outside repository)
+.gate-output.sqlite*
