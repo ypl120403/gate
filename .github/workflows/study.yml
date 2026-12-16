@@ -1,0 +1,863 @@
+# One bounded, isolated campaign. No Pages job, production pin writes or budget initialization.
+name: Gate 1.2.8 isolated seven-day paired study
+on:
+  push:
+    branches: [validation/gate-128-study]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: gate-128-isolated-observation
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/gate-128-study' && github.run_attempt == '1' && vars.GATE_128_STOP != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      anchor: ${{ steps.seed.outputs.anchor }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - &python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - run: ruff check . && python acceptance/isolated_test.py -o addopts= -q tests/test_study.py tests/test_trial.py tests/test_beta.py
+      - id: seed
+        env: &credentials
+          GATE_CLOUD_ANCHOR: '8f75ecc94a781d56bd0ca4e628ed81a6d68a937d'
+          GATE_DAILY_REQUEST_LIMIT: '1000'
+          GATE_CLOUD_BUDGET: 'true'
+          GATE_CLOUD_REPOSITORY: ypl120403/gate
+          GATE_BUDGET_BACKEND: git
+          GATE_INIT_BUDGET: 'false'
+          GATE_INCREMENTAL: 'true'
+          GATE_PAIRED_TRIAL: 'true'
+          GATE_FRESH_TIER: 'true'
+          GATE_PRODUCTION_ENABLED: 'false'
+          GATE_PACE_MINUTES: '120'
+          GATE_EVIDENCE_POLICY: '{"window_seconds":86400,"freshness_seconds":21600,"separation_seconds":1800,"formal_epochs":2,"preferred_epochs":3}'
+          MAX_PUBLISH_TOTAL: '30'
+          CHECK_BACKEND: legacy
+          CHECK_CONCURRENCY: '6'
+          CHECK_REQUEST_BUDGET: '76'
+          CHECK_DEADLINE: '750'
+          MAX_WORKER_ERROR_RATIO: '0.25'
+          DOMAIN: ${{ secrets.DOMAIN }}
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+          STUDY_STOP: ${{ vars.GATE_128_STOP }}
+        run: python gate_study.py
+  r000:
+    needs: prepare
+    if: &allowed "!cancelled() && needs.prepare.result == 'success' && vars.GATE_128_STOP != 'true' && github.run_attempt == '1'"
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-hold
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: &measure
+      - *checkout
+      - *python
+      - run: python -m pip install -r requirements.txt
+      - name: Isolated pair with one shared budget
+        env: *credentials
+        run: python gate_study.py
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('trial-summary.json') != ''
+        with:
+          name: measurement-${{ github.job }}
+          path: trial-summary.json
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: success() && hashFiles('study-output/nodes.txt') != ''
+        with:
+          name: test-feed-${{ github.job }}
+          path: study-output/
+          retention-days: 2
+  r001:
+    needs: [prepare, r000]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r002:
+    needs: [prepare, r001]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r003:
+    needs: [prepare, r002]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r004:
+    needs: [prepare, r003]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r005:
+    needs: [prepare, r004]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r006:
+    needs: [prepare, r005]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r007:
+    needs: [prepare, r006]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r008:
+    needs: [prepare, r007]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r009:
+    needs: [prepare, r008]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r010:
+    needs: [prepare, r009]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r011:
+    needs: [prepare, r010]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r012:
+    needs: [prepare, r011]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r013:
+    needs: [prepare, r012]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r014:
+    needs: [prepare, r013]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r015:
+    needs: [prepare, r014]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r016:
+    needs: [prepare, r015]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r017:
+    needs: [prepare, r016]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r018:
+    needs: [prepare, r017]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r019:
+    needs: [prepare, r018]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r020:
+    needs: [prepare, r019]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r021:
+    needs: [prepare, r020]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r022:
+    needs: [prepare, r021]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r023:
+    needs: [prepare, r022]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r024:
+    needs: [prepare, r023]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r025:
+    needs: [prepare, r024]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r026:
+    needs: [prepare, r025]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r027:
+    needs: [prepare, r026]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r028:
+    needs: [prepare, r027]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r029:
+    needs: [prepare, r028]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r030:
+    needs: [prepare, r029]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r031:
+    needs: [prepare, r030]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r032:
+    needs: [prepare, r031]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r033:
+    needs: [prepare, r032]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r034:
+    needs: [prepare, r033]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r035:
+    needs: [prepare, r034]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r036:
+    needs: [prepare, r035]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r037:
+    needs: [prepare, r036]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r038:
+    needs: [prepare, r037]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r039:
+    needs: [prepare, r038]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r040:
+    needs: [prepare, r039]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r041:
+    needs: [prepare, r040]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r042:
+    needs: [prepare, r041]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r043:
+    needs: [prepare, r042]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r044:
+    needs: [prepare, r043]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r045:
+    needs: [prepare, r044]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r046:
+    needs: [prepare, r045]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r047:
+    needs: [prepare, r046]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r048:
+    needs: [prepare, r047]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r049:
+    needs: [prepare, r048]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r050:
+    needs: [prepare, r049]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r051:
+    needs: [prepare, r050]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r052:
+    needs: [prepare, r051]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r053:
+    needs: [prepare, r052]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r054:
+    needs: [prepare, r053]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r055:
+    needs: [prepare, r054]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r056:
+    needs: [prepare, r055]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r057:
+    needs: [prepare, r056]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r058:
+    needs: [prepare, r057]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r059:
+    needs: [prepare, r058]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r060:
+    needs: [prepare, r059]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r061:
+    needs: [prepare, r060]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r062:
+    needs: [prepare, r061]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r063:
+    needs: [prepare, r062]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r064:
+    needs: [prepare, r063]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r065:
+    needs: [prepare, r064]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r066:
+    needs: [prepare, r065]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r067:
+    needs: [prepare, r066]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r068:
+    needs: [prepare, r067]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r069:
+    needs: [prepare, r068]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r070:
+    needs: [prepare, r069]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r071:
+    needs: [prepare, r070]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r072:
+    needs: [prepare, r071]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r073:
+    needs: [prepare, r072]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r074:
+    needs: [prepare, r073]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r075:
+    needs: [prepare, r074]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r076:
+    needs: [prepare, r075]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r077:
+    needs: [prepare, r076]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r078:
+    needs: [prepare, r077]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r079:
+    needs: [prepare, r078]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r080:
+    needs: [prepare, r079]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r081:
+    needs: [prepare, r080]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r082:
+    needs: [prepare, r081]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r083:
+    needs: [prepare, r082]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  r084:
+    needs: [prepare, r083]
+    if: *allowed
+    env:
+      STUDY_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+    environment: gate128-observe
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps: *measure
+  report:
+    needs: [prepare, r084]
+    if: "!cancelled() && needs.prepare.result == 'success'"
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - *python
+      - run: python -m pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: measurement-*
+          path: samples
+      - run: |
+          python gate_compare.py trial samples/*/trial-summary.json > study.json
+          cat study.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seven-day-aggregate
+          path: study.json
+          retention-days: 28
