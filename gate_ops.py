@@ -3,7 +3,7 @@
 import json
 import os
 
-from gate_budget import CLOUD_MARGIN, WINDOW, GitStore, validate
+from gate_budget import GitStore, validate
 from gate_budget_cloud import GitHubAuthority
 from gate_budget_guard import configured_budget
 
@@ -80,16 +80,15 @@ def main():
     ledger, stamp = read_json(api, "/contents/budget.json?ref=" + tip)
     validate(ledger)
     if command == "status":
-        reserved = sum(e["count"] for e in ledger["entries"].values() if stamp - e["at"] < WINDOW + CLOUD_MARGIN)
-        info = {
-            "settings": settings(ledger.get("operator", {})),
-            "cooldown_until": ledger["cooldown"],
-            "ledger_reserved": reserved,
-            "budget_headroom": max(0, 1000 - reserved) if ledger["cooldown"] <= stamp else 0,
-            "cloudflare_requests": None,
-            "cpu_exceeded": None,
-            "observed_at": stamp,
-        }
+        from gate_health import repository_status, snapshot
+
+        info = snapshot(ledger, stamp)
+        info["settings"] = settings(ledger.get("operator", {}))
+        info["storage"] = (
+            repository_status(GitHubAuthority(remote.PRIVATE, env.get("GATE_STATE_TOKEN")))
+            if env.get("GATE_STATE_TOKEN")
+            else None
+        )
     else:
         require(ledger.get("cloud_authority", {}).get("anchor") == env["GATE_CLOUD_ANCHOR"], "unmigrated")
         values = {key: env.get("SET_" + key.upper()) for key in [*FIELDS, "fresh"]}

@@ -290,10 +290,36 @@ class Budget:
             n = min(requested, max(0, self.limit - sum(e["count"] for e in s["entries"].values())))
             if n < minimum:
                 return None, 0, "budget_exhausted", s["epoch"]
-            if measurement_limit is not None:
+            # Protect the fixed seven-day paired campaign, including its queue grace.
+            # Never change detection pacing or create a split policy for measurements.
+            start = 1797494369
+            if (
+                purpose == "measurement"
+                and s.get("recovery", {}).get("not_before") == start
+                and start <= now < start + 10 * 86400
+            ):
+                last = max(
+                    (e["at"] for e in s["entries"].values() if e.get("purpose") == "detection" and e["count"]),
+                    default=0,
+                )
+                if split_pace or not 900 <= now - last <= 1800:
+                    return None, 0, "outside_study_gap", s["epoch"]
+                # 13 rounds x 76 in 25h01m; 80 total per two hours.
+                aux = sum(
+                    e["count"]
+                    for e in s["entries"].values()
+                    if e.get("purpose") != "detection" and now - e["at"] < 7200
+                )
+                n = min(n, max(0, 4 - aux))
+                if n < minimum:
+                    return None, 0, "study_margin", s["epoch"]
+                measurement_limit_local = min(12, measurement_limit if measurement_limit is not None else 12)
+            else:
+                measurement_limit_local = measurement_limit
+            if measurement_limit_local is not None:
                 # Untagged pre-upgrade reservations are charged conservatively to the subquota.
                 measured = sum(e["count"] for e in s["entries"].values() if e.get("purpose", "legacy") != "detection")
-                n = min(n, max(0, measurement_limit - measured))
+                n = min(n, max(0, measurement_limit_local - measured))
                 if n < minimum:
                     return None, 0, "measurement_quota", s["epoch"]
             if measurement_bytes is not None:

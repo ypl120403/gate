@@ -112,8 +112,9 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - name: Validate configuration only
         env:
-          DOMAIN: ${{ secrets.DOMAIN }}
-          EDGETUNNEL_PASSWORD: ${{ secrets.EDGETUNNEL_PASSWORD }}
+          DOMAIN: ${{ env.CHECK_BACKEND == 'legacy' && secrets.DOMAIN || '' }}
+          CHECK_WORKER: ${{ env.CHECK_BACKEND == 'edgetunnel' && secrets.EDGETUNNEL_DOMAIN || '' }}
+          EDGETUNNEL_PASSWORD: ${{ env.CHECK_BACKEND == 'edgetunnel' && secrets.EDGETUNNEL_PASSWORD || '' }}
         run: python vpngate.py --check-config
   check:
     if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/main' && vars.GATE_PRODUCTION_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.operation == 'check' || inputs.operation == 'restore')
@@ -138,8 +139,9 @@ jobs:
         if: inputs.operation != 'restore'
         id: tx
         env:
-          DOMAIN: ${{ secrets.DOMAIN }}
-          EDGETUNNEL_PASSWORD: ${{ secrets.EDGETUNNEL_PASSWORD }}
+          DOMAIN: ${{ env.CHECK_BACKEND == 'legacy' && secrets.DOMAIN || '' }}
+          CHECK_WORKER: ${{ env.CHECK_BACKEND == 'edgetunnel' && secrets.EDGETUNNEL_DOMAIN || '' }}
+          EDGETUNNEL_PASSWORD: ${{ env.CHECK_BACKEND == 'edgetunnel' && secrets.EDGETUNNEL_PASSWORD || '' }}
           GATE_GITHUB_TOKEN: ${{ github.token }}
           GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
         run: python gate_production.py --output staged-public
