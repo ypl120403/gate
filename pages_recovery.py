@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
+import re
 import tarfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,12 +16,24 @@ MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
 MAX_AGE = timedelta(hours=2)
 
 
-def restore_artifact(archive: Path, output: Path, now: datetime | None = None) -> None:
-    """Restore only the expected regular files, without interpreting tar paths."""
-    if archive.stat().st_size > MAX_ARTIFACT_BYTES:
+def restore_artifact(
+    archive: Path, output: Path, now: datetime | None = None, *, rollback_sha256: str | None = None
+) -> None:
+    """Stage a recent artifact or the exact bytes of a previously verified release.
+
+    A pinned rollback relaxes only the maximum age. It never publishes, and its
+    successful staging does not prove that older nodes still work.
+    """
+    with archive.open("rb") as source:
+        raw = source.read(MAX_ARTIFACT_BYTES + 1)
+    if len(raw) > MAX_ARTIFACT_BYTES:
         raise ValueError("Pages artifact exceeds the recovery size limit")
+    if rollback_sha256 is not None and (
+        not re.fullmatch(r"[0-9a-f]{64}", rollback_sha256) or hashlib.sha256(raw).hexdigest() != rollback_sha256
+    ):
+        raise ValueError("Rollback artifact digest does not match the approved release")
     files: dict[str, bytes] = {}
-    with tarfile.open(archive, "r:") as artifact:
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as artifact:
         for member in artifact:
             name = member.name.removeprefix("./")
             if member.isdir() and name in ("", "."):
@@ -45,7 +60,7 @@ def restore_artifact(archive: Path, output: Path, now: datetime | None = None) -
     if type(published) is not int or published <= 0 or published != len(lines):
         raise ValueError("Pages artifact publication count is inconsistent")
     age = (now or datetime.now(timezone.utc)) - generated
-    if age < -timedelta(minutes=5) or age > MAX_AGE:
+    if age < -timedelta(minutes=5) or (rollback_sha256 is None and age > MAX_AGE):
         raise ValueError("Pages artifact timestamp is outside the recovery window")
 
     output.mkdir(parents=True, exist_ok=False)
@@ -57,6 +72,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--rollback-sha256", help="Exact SHA-256 from the independently verified release record")
     args = parser.parse_args()
-    restore_artifact(args.archive, args.output)
+    restore_artifact(args.archive, args.output, rollback_sha256=args.rollback_sha256)
     print("Pages artifact validated and restored; no detection requests sent.")

@@ -1,5 +1,5 @@
-from datetime import datetime, timedelta, timezone
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -99,3 +99,53 @@ def test_snapshot_not_mutated():
     s['ledger'].pop('epoch')
     assess(s, NOW)
     assert 'epoch' not in s['ledger']
+
+
+def test_local_report_shows_timed_hold_until_boundary_but_never_authorizes():
+    s = sample()
+    end = NOW + timedelta(minutes=12)
+    s['ledger']['cooldown'] = int(end.timestamp())
+    held = assess(s, NOW)
+    assert held['budget_status'] == 'cooldown'
+    assert held['budget_hold_until'] == end.isoformat()
+    assert end.isoformat() in render(held)
+    expired = assess(s, end)
+    assert expired['budget_status'] == 'recorded_not_authorized'
+    assert expired['budget_hold_until'] is None
+    assert expired['ledger_reserved'] == 1000
+    assert expired['production_authorized'] is False
+
+
+def test_cloud_hold_uses_observed_timestamp_but_ages_out_without_authorizing():
+    from gate_admin import assess_cloud
+    end = NOW + timedelta(minutes=12)
+    snapshot = {'observed_at': NOW.isoformat(), 'budget': 'cooldown',
+                'budget_hold_until': end.isoformat(), 'ledger_reserved': 1000}
+    held = assess_cloud(snapshot, NOW)
+    assert held['budget_status'] == 'cooldown'
+    assert held['budget_hold_until'] == end.isoformat()
+    expired = assess_cloud(snapshot, end)
+    assert expired['budget_status'] == 'recorded_not_authorized'
+    assert not expired['production_authorized']
+    assert assess_cloud(snapshot, NOW + timedelta(minutes=31))['budget_status'] == 'unknown'
+    for invalid in ('unknown', NOW.isoformat(), '2026-12-15T20:00:00'):
+        assert assess_cloud(dict(snapshot, budget_hold_until=invalid), NOW)['budget_status'] == 'unknown'
+
+
+def test_cloud_preflight_uses_same_readonly_hold_status(monkeypatch, tmp_path, capsys):
+    from datetime import datetime, timezone
+
+    from acceptance import round4_cloud_preflight as preflight
+
+    last = int(datetime.now(timezone.utc).timestamp())
+    s = sample()['ledger']
+    s.update(last=last, cooldown=last + 1800)
+    monkeypatch.setattr(preflight, 'file', lambda name, _ref: s if name == 'budget.json' else sample()['pin'])
+    monkeypatch.setattr(preflight, 'api', lambda path: {'total_count': 0} if '/runs?' in path
+                        else {'state': 'disabled_manually'})
+    monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(tmp_path / 'summary.md'))
+    preflight.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result['budget'] == 'cooldown'
+    assert result['budget_hold_until'] == datetime.fromtimestamp(last + 1800, tz=timezone.utc).isoformat()
+    assert not result['production_authorized']

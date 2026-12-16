@@ -17,8 +17,9 @@ def file(path, branch):
     return json.loads(base64.b64decode(payload["content"]))
 
 def main():
-    result = {"observed_at": datetime.now(timezone.utc).isoformat(),
-              "budget": "unknown", "ledger_reserved": None,
+    now = datetime.now(timezone.utc)
+    result = {"observed_at": now.isoformat(),
+              "budget": "unknown", "ledger_reserved": None, "budget_hold_until": None,
               "pin": "unknown", "generation": None,
               "legacy_state": "unknown", "inflight_count": None,
               "production_authorized": False}
@@ -26,10 +27,18 @@ def main():
         ledger = file("budget.json", "gate-budget-v1")
         entries = ledger["entries"]
         counts = [e["count"] for e in entries.values()]
-        if (ledger["version"] == 1 and all(type(n) is int and 0 <= n <= 1000 for n in counts)
-                and sum(counts) <= 1000):
+        end = ledger["cooldown"]
+        if (type(ledger["version"]) is int and ledger["version"] == 1 and
+                type(end) is int and 0 <= end <= 253402300799 and
+                all(type(n) is int and 0 <= n <= 1000 for n in counts) and sum(counts) <= 1000):
             result["ledger_reserved"] = sum(counts)
-            result["budget"] = "frozen" if ledger["cooldown"] == 253402300799 else "recorded_not_authorized"
+            if end == 253402300799:
+                result["budget"] = "frozen"
+            elif end > now.timestamp():
+                result["budget"] = "cooldown"
+                result["budget_hold_until"] = datetime.fromtimestamp(end, tz=timezone.utc).isoformat()
+            else:
+                result["budget"] = "recorded_not_authorized"
     except Exception:
         pass
     try:

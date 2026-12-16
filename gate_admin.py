@@ -4,10 +4,10 @@ import copy
 import html
 import json
 import re
-from pathlib import Path
 from datetime import datetime, timezone
+from pathlib import Path
 
-from gate_budget import validate, BudgetError, CAP
+from gate_budget import CAP, BudgetError, validate
 from gate_monitor import load_history, summarize
 
 
@@ -21,7 +21,7 @@ def read_json(path, limit=1024 * 1024):
 
 def assess(snapshot, now):
     result = {'report_generated_at': now.isoformat(), 'source': 'ledger_snapshot', 'snapshot_age_minutes': None, 'budget_status': 'unknown',
-              'ledger_reserved': None, 'cap': CAP, 'active_reservations': None,
+              'ledger_reserved': None, 'cap': CAP, 'active_reservations': None, 'budget_hold_until': None,
               'pin_status': 'unknown', 'generation': None,
               'legacy_status': 'unknown', 'inflight_runs': None,
               'cloud_full_verified': False, 'migration_verified': False,
@@ -40,10 +40,13 @@ def assess(snapshot, now):
         ledger = validate(copy.deepcopy(snapshot.get('ledger')))
         result['ledger_reserved'] = sum(e['count'] for e in ledger['entries'].values())
         result['active_reservations'] = sum(e['active'] for e in ledger['entries'].values())
-        result['budget_status'] = ('frozen' if ledger['cooldown'] == 253402300799 else
-                                   'cooldown' if ledger['cooldown'] > now.timestamp() else
-                                   'recorded_not_authorized')
-    except (BudgetError, TypeError, ValueError):
+        result['budget_status'] = 'recorded_not_authorized'
+        if ledger['cooldown'] == 253402300799:
+            result['budget_status'] = 'frozen'
+        elif ledger['cooldown'] > now.timestamp():
+            result['budget_hold_until'] = datetime.fromtimestamp(ledger['cooldown'], tz=timezone.utc).isoformat()
+            result['budget_status'] = 'cooldown'
+    except (BudgetError, TypeError, ValueError, OSError, OverflowError):
         pass
     pin = snapshot.get('pin')
     if isinstance(pin, dict) and type(pin.get('generation')) is int and pin.get('schema') == 1:
@@ -72,8 +75,22 @@ def assess_cloud(snapshot, now):
         return result
     count = snapshot.get('ledger_reserved')
     state = snapshot.get('budget')
-    if type(count) is int and 0 <= count <= CAP and state in ('frozen', 'recorded_not_authorized'):
-        result['ledger_reserved'], result['budget_status'] = count, state
+    until = snapshot.get('budget_hold_until')
+    if type(count) is int and 0 <= count <= CAP:
+        if state in ('frozen', 'recorded_not_authorized') and until is None:
+            result['ledger_reserved'], result['budget_status'] = count, state
+        elif state == 'cooldown' and isinstance(until, str):
+            try:
+                hold_end = datetime.fromisoformat(until)
+                observed = datetime.fromisoformat(snapshot['observed_at'].replace('Z', '+00:00'))
+                if hold_end > observed:
+                    result['ledger_reserved'] = count
+                    result['budget_status'] = 'recorded_not_authorized'
+                    if hold_end > now:
+                        result['budget_status'] = 'cooldown'
+                        result['budget_hold_until'] = hold_end.astimezone(timezone.utc).isoformat()
+            except (TypeError, ValueError, OverflowError):
+                pass
     if snapshot.get('pin') == 'uninitialized' and type(snapshot.get('generation')) is int and snapshot['generation'] == 0:
         result['pin_status'], result['generation'] = 'uninitialized', 0
     if snapshot.get('legacy_state') in ('active', 'disabled_manually', 'disabled_inactivity', 'disabled_fork'):
@@ -94,7 +111,9 @@ def report(snapshot, history, now, *, cloud_summary=False):
 
 
 def render(result):
-    esc = lambda value: html.escape(str(value), quote=True)
+    def esc(value):
+        return html.escape(str(value), quote=True)
+
     def val(key):
         value = result.get(key)
         return '未知' if value is None else esc(value)
@@ -105,6 +124,7 @@ def render(result):
     rows = [('报告生成时间（UTC）', val('report_generated_at')),
             ('快照年龄（生成时，分钟）', val('snapshot_age_minutes')),
             ('预算状态', labels.get(result.get('budget_status'), '未知')),
+            ('保护期截止（UTC）', val('budget_hold_until')),
             ('账本保留量（非实际用量）', val('ledger_reserved')),
             ('受控上限（非账户额度）', val('cap')),
             ('未结算预留数', val('active_reservations')),
@@ -130,11 +150,13 @@ def render(result):
         notes.append('旧任务尚未确认全部结束；禁止切换。')
     if result.get('budget_status') == 'frozen':
         notes.append('账本冻结；必须按权威迁移流程核对，不得直接清零或解冻。')
+    if result.get('budget_status') == 'cooldown':
+        notes.append('预算保护期内不得发起检测；到期需重新核对，不等于已获授权。')
     if result.get('pin_status') != 'recorded_not_verified':
         notes.append('生产版本标记尚未确认已初始化。')
     if not result.get('cloud_full_verified'):
         notes.append('完整候选尚无云端验收记录；仅预检不能替代验收。')
-    diagnosis = '<ul>' + ''.join('<li>' + esc(note) + '</li>' for note in notes) + '</ul>' 
+    diagnosis = '<ul>' + ''.join('<li>' + esc(note) + '</li>' for note in notes) + '</ul>'
     return '''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gate 运维检查</title><style>body{font:16px/1.6 system-ui,sans-serif;max-width:850px;margin:auto;padding:20px;color:#243242;background:#f6f8fa}table{width:100%;border-collapse:collapse;background:white}th,td{padding:10px;border-bottom:1px solid #ddd;text-align:left}th{width:55%}a{color:#175b9b}.hold{border-left:4px solid #a66b1c;padding:12px;background:white}</style><h1>Gate 运维检查</h1><p class="hold">生产未获授权。本页是只读快照，不提供解冻、启动、发布或删除操作。</p><p>报告是生成时的静态记录，打开旧报告不会更新；生成时超过30分钟的快照、无效输入或缺失记录显示未知；账本保留量不是 Cloudflare 账户用量。记录不证明客户端可用。</p><table>''' + table + '</table><h2>诊断建议</h2>' + diagnosis + '''<h2>操作入口（需人工确认）</h2><p><a href="https://github.com/ypl120403/gate/actions">检查工作流及失败日志</a> · <a href="https://github.com/ypl120403/gate/settings/actions">核对 Actions 配置</a> · <a href="https://dash.cloudflare.com/">核对 Cloudflare 用量</a></p><p>正式切换须独立确认旧写入者停止、完整候选验收及预算迁移。不得根据此报告授权新请求。</p></html>'''
 
 

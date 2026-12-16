@@ -1,7 +1,7 @@
 name: Gate cold-start isolated acceptance
 on:
   push:
-    branches: ['validation/v1.2.8-cold-start-handoff']
+    branches: ['validation/v1.2.8-cold-start-handoff', 'validation/v1.2.8-release-evidence']
 permissions:
   contents: read
 jobs:
