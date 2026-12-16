@@ -1,14 +1,1 @@
-{
-  "version": 1,
-  "last": 0,
-  "cooldown": 253402300799,
-  "epoch": 0,
-  "entries": {
-    "bootstrap-hold": {
-      "at": 0,
-      "count": 1000,
-      "active": false,
-      "purpose": "legacy"
-    }
-  }
-}
+{"version":1,"last":1797404189,"cooldown":1797494369,"epoch":0,"entries":{"recovery-hold":{"at":1797404189,"count":1000,"active":false,"purpose":"legacy"}},"cloud_authority":{"repo":"ypl120403/gate","anchor":"8f75ecc94a781d56bd0ca4e628ed81a6d68a937d","parent":"8f75ecc94a781d56bd0ca4e628ed81a6d68a937d"},"recovery":{"previous_tip":"8f75ecc94a781d56bd0ca4e628ed81a6d68a937d","not_before":1797494369}}
