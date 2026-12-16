@@ -1,1 +1,1 @@
-{"schema": 1, "status": "uninitialized", "generation": 0, "checkpoint_commit": null}
+{"checkpoint_commit": "616dfc0f5fdc4a97938d7f70956f9dabff9a05d3", "generation": 1, "schema": 1, "status": "ready"}
