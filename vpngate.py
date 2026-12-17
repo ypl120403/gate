@@ -448,6 +448,31 @@ def parse_edge_hosts(raw: str) -> list[str]:
     return endpoints
 
 
+def parse_runtime_quarantine(raw: str) -> frozenset[tuple[str, int]]:
+    """Explicit operator incident quarantine, exact endpoints only; no network I/O."""
+    if not raw.strip():
+        return frozenset()
+    if len(raw) > 16384:
+        raise ConfigError("GATE_RUNTIME_QUARANTINE too large")
+    entries = raw.split(",")
+    if len(entries) > 100:
+        raise ConfigError("GATE_RUNTIME_QUARANTINE supports at most 100 endpoints")
+    result = set()
+    for entry in entries:
+        match = re.fullmatch(r"([A-Za-z0-9.-]+):(\d{1,5})", entry.strip())
+        if not match:
+            raise ConfigError("GATE_RUNTIME_QUARANTINE requires exact hostname:port entries")
+        host, port = normalize_hostname(match[1]), int(match[2])
+        if not host or not 1 <= port <= 65535:
+            raise ConfigError("GATE_RUNTIME_QUARANTINE contains invalid endpoint")
+        result.add((host, port))
+    return frozenset(result)
+
+
+def runtime_quarantined(host: str, port: int, cfg: "Config") -> bool:
+    return (str(host).lower(), port) in cfg.runtime_quarantine
+
+
 def derive_nodes_url() -> str:
     """从 GITHUB_REPOSITORY 推导 nodes.txt 地址；本地运行回退占位。"""
     explicit = os.environ.get("NODES_URL", "").strip()
@@ -494,11 +519,13 @@ class Config:
     incremental: bool = False
     pace_minutes: int = 60
     split_pace: bool = False
+    runtime_quarantine: frozenset[tuple[str, int]] = frozenset()
 
     @property
     def effective_request_limit(self) -> int:
         """Apply the absolute per-run request budget even if MAX_CHECK_NODES is zero."""
-        return min(self.max_check_nodes or self.request_budget, self.request_budget)
+        remaining = max(0, self.request_budget - int(self.check_backend == "edgetunnel"))
+        return min(self.max_check_nodes or remaining, remaining)
 
     @classmethod
     def load(cls) -> "Config":
@@ -582,6 +609,7 @@ class Config:
             incremental=incremental in ("true", "1"),
             pace_minutes=pace_minutes,
             split_pace=split_pace in ("true", "1"),
+            runtime_quarantine=parse_runtime_quarantine(os.environ.get("GATE_RUNTIME_QUARANTINE", "")),
         )
 
 
@@ -1426,6 +1454,8 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
     best_by_host: dict[str, tuple[str, dict[str, Any]]] = {}
     for code, group in ordered:
         for node in group["nodes"]:
+            if runtime_quarantined(node.get("host"), node.get("port"), cfg):
+                continue
             host_key = str(node.get("host") or "").lower()
             previous = best_by_host.get(host_key)
             if previous is None or (publish_sort_key(node), code) < (publish_sort_key(previous[1]), previous[0]):
@@ -1433,6 +1463,8 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
     for code, group in ordered:
         counters: Counter[str] = Counter()
         for node in sorted(group["nodes"], key=publish_sort_key):
+            if runtime_quarantined(node.get("host"), node.get("port"), cfg):
+                continue
             kind = node.get("residential")
             if kind not in limits:
                 kind = "unknown"
@@ -1637,7 +1669,8 @@ def write_step_summary(data: dict[str, Any], nodes_count: int | None, cfg: Confi
         f"| 计划检测 | {stats['checked']} |\n",
         f"| 已提交（请求数上界） | {stats.get('submitted', stats['checked'])} |\n",
         f"| 未提交 | {stats.get('not_submitted', 0)} |\n",
-        f"| 本轮请求预算 | {cfg.effective_request_limit} |\n",
+        f"| 本轮请求预算（含登录） | {cfg.request_budget} |\n",
+        f"| 节点检测上限（不含登录） | {cfg.effective_request_limit} |\n",
         f"| 超时未完成 | {stats['timed_out']} |\n",
         f"| 检测成功 | {stats['success']} |\n",
         f"| 未成功（含未检测） | {stats['failed']}（Worker 异常 {stats['worker_errors']}）|\n",
@@ -1773,6 +1806,7 @@ def main(*, check_config: bool = False) -> None:
         log("配置自检", f"检测地址格式通过；实际运行时每轮最多送检：{limit}。")
         log("配置自检", f"检测模式：{cfg.check_backend}；国家分组：{cfg.group_by}")
         log("配置自检", f"MAX_PUBLISH_TOTAL={cfg.max_publish_total}（0 表示不限量）。")
+        log("配置自检", f"运行异常隔离端点：{len(cfg.runtime_quarantine)} 个。")
         log("配置自检", "本次检测请求 0 次。服务连通性和 Secret 指向的实际服务需在线确认。")
         return
 
@@ -1794,6 +1828,12 @@ def main(*, check_config: bool = False) -> None:
     extra_443 = len(candidates) - len(original_nodes)
     unique_nodes = prioritize(candidates)
     deduped_count = len(unique_nodes)
+    unique_nodes = [n for n in unique_nodes if not runtime_quarantined(n.host, n.port, cfg)]
+    runtime_quarantine_count = deduped_count - len(unique_nodes)
+    if cfg.runtime_quarantine:
+        log("RUNTIME", f"隔离 {runtime_quarantine_count} 个候选端点；不送检，不参与新订阅")
+        if not unique_nodes:
+            die("RUNTIME", "没有未隔离候选；不送检，旧订阅不得视为安全")
     # Keep the entire candidate pool for incremental exploration; only legacy truncates here.
     if not cfg.incremental:
         unique_nodes = unique_nodes[: cfg.effective_request_limit]
@@ -1805,9 +1845,11 @@ def main(*, check_config: bool = False) -> None:
             log("HISTORY", "历史记录不可用；从无历史探索开始")
 
     log("VPN GATE", f"原始节点 {raw_count}, SSTP {sstp_count}, 新增 443 候选 {extra_443}, 去重后 {deduped_count}, 候选池 {len(unique_nodes)}")
-    log("CLOUDFLARE WORKER", f"计划检测上限: {min(len(unique_nodes), cfg.effective_request_limit)}，本轮请求预算 {cfg.effective_request_limit}")
+    log("CLOUDFLARE WORKER", f"计划检测上限: {min(len(unique_nodes), cfg.effective_request_limit)}，本轮请求预算（含登录） {cfg.request_budget}")
 
     login_cost = int(cfg.check_backend == "edgetunnel")
+    if not unique_nodes or cfg.effective_request_limit < 1:
+        die("BUDGET", "没有可送检端点或预算不足以同时承担登录及检测；零检测请求，不覆盖旧订阅")
     reservation_started = time.time()
     reservation_monotonic = time.monotonic()
     try:
@@ -1958,7 +2000,9 @@ def main(*, check_config: bool = False) -> None:
 
     data["stats"]["extra_443_candidates"] = extra_443
     data["stats"]["unique_candidates"] = deduped_count
-    data["stats"]["request_budget"] = cfg.effective_request_limit
+    data["stats"]["request_budget"] = cfg.request_budget
+    data["stats"]["node_check_limit"] = cfg.effective_request_limit
+    data["stats"]["runtime_quarantined_candidates"] = runtime_quarantine_count
     data["check_backend"] = cfg.check_backend
     if metadata_counts is not None:
         data["stats"]["exit_metadata_catalog"] = metadata_counts
