@@ -1,0 +1,38 @@
+name: Stop superseded isolated study
+on:
+  push:
+    branches: [validation/edgetunnel-adaptation-20261217]
+    paths: ['.github/workflows/stop-superseded-study.yml']
+permissions:
+  actions: write
+  contents: read
+jobs:
+  stop:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/edgetunnel-adaptation-20261217'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Cancel only the verified superseded study run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run=49767078567
+          base="repos/$GITHUB_REPOSITORY/actions/runs/$run"
+          doc="$(gh api "$base")"
+          test "$(jq -r .head_branch <<<"$doc")" = validation/gate-128-study
+          test "$(jq -r .name <<<"$doc")" = 'Gate 1.2.8 isolated seven-day paired study'
+          test "$(jq -r .id <<<"$doc")" = "$run"
+          if [ "$(jq -r .status <<<"$doc")" != completed ]; then
+            gh api -X POST "$base/cancel"
+          fi
+          for i in $(seq 1 20); do
+            status="$(gh api "$base" --jq .status)"
+            echo "study_status=$status"
+            if [ "$status" = completed ]; then
+              gh api "$base" --jq '{id,status,conclusion}'
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 2
