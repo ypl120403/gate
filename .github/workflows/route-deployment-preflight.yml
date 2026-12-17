@@ -1,0 +1,67 @@
+name: Latest route adaptation deployment preflight
+on:
+  push:
+    branches: [validation/edgetunnel-adaptation-20261217]
+    paths: ['.github/workflows/route-deployment-preflight.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Verify real repository configuration without active probes
+        env:
+          DOMAIN: ${{ secrets.DOMAIN }}
+          EDGETUNNEL_PASSWORD: ${{ secrets.EDGETUNNEL_PASSWORD }}
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+          GATE_RUNTIME_EVIDENCE_JSON: ${{ secrets.GATE_RUNTIME_EVIDENCE_JSON }}
+          GATE_RUNTIME_PROFILE: ${{ vars.GATE_RUNTIME_PROFILE }}
+          HOSTS_ENTRY: ${{ vars.HOSTS_ENTRY }}
+          GATE_CLOUD_ANCHOR: ${{ vars.GATE_CLOUD_ANCHOR }}
+          GATE_PIN_ANCHOR: ${{ vars.GATE_PIN_ANCHOR }}
+          GATE_EVIDENCE_POLICY: ${{ vars.GATE_EVIDENCE_POLICY }}
+          GATE_PRODUCTION_ENABLED: ${{ vars.GATE_PRODUCTION_ENABLED }}
+          GATE_CLOUD_RULES_VERIFIED: ${{ vars.GATE_CLOUD_RULES_VERIFIED }}
+          GATE_WRITERS_ISOLATED: ${{ vars.GATE_WRITERS_ISOLATED }}
+          GATE_INIT_STATE: ${{ vars.GATE_INIT_STATE }}
+          CHECK_BACKEND: ${{ vars.CHECK_BACKEND || 'legacy' }}
+          GATE_REQUIRE_ROUTE_EVIDENCE: 'true'
+          CHECK_REQUEST_BUDGET: '40'
+          GATE_DAILY_REQUEST_LIMIT: '1000'
+        run: |
+          python - <<'PY'
+          import os, json, pathlib
+          import vpngate, gate_route_quality, gate_client_canary, gate_route_evidence, gate_production
+          keys = ['DOMAIN','GATE_STATE_TOKEN','GATE_RUNTIME_EVIDENCE_JSON','GATE_RUNTIME_PROFILE','HOSTS_ENTRY','GATE_CLOUD_ANCHOR','GATE_PIN_ANCHOR','GATE_EVIDENCE_POLICY']
+          missing = [k for k in keys if not os.getenv(k)]
+          flags = {k: os.getenv(k)=='true' for k in ['GATE_PRODUCTION_ENABLED','GATE_CLOUD_RULES_VERIFIED','GATE_WRITERS_ISOLATED','GATE_INIT_STATE']}
+          if os.getenv('CHECK_BACKEND') == 'edgetunnel' and not os.getenv('EDGETUNNEL_PASSWORD'):
+              missing.append('EDGETUNNEL_PASSWORD')
+          result = {'missing':missing,'flags':flags,'qualified_routes':0,'config_valid':False,'active_probe_requests':0,'production_deployed':False}
+          try:
+              cfg = vpngate.Config.load()
+              result['qualified_routes'] = len(cfg.qualified_routes)
+              result['config_valid'] = True
+          except Exception as exc:
+              result['config_error_type'] = type(exc).__name__
+          print(json.dumps(result, ensure_ascii=False))
+          pathlib.Path('preflight-result.json').write_text(json.dumps(result,indent=2))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('Latest strict-route deployment preflight (no node probes)\n\n')
+              f.write('Missing configuration: '+(', '.join(missing) or 'none')+'\n\n')
+              f.write('Qualified routes: '+str(result['qualified_routes'])+'\n\n')
+              f.write('Strict config valid: '+str(result['config_valid'])+'\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanitized-deployment-preflight
+          path: preflight-result.json

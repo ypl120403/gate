@@ -20,6 +20,7 @@ from gate_planner import scope_for
 import gate_remote_state as remote
 import gate_output_journal as output
 import gate_runtime_guard as runtime_guard
+import gate_route_quality
 import vpngate
 
 SHA = re.compile(r'[0-9a-f]{40}')
@@ -102,6 +103,7 @@ def run(dest):
     pub=GitHubAuthority(remote.PUBLIC,env['GATE_GITHUB_TOKEN']); priv=GitHubAuthority(remote.PRIVATE,env['GATE_STATE_TOKEN'])
     stamp=verify_authority(pub,priv,env)
     cfg=vpngate.Config.load(); scope=scope_for(cfg)
+    require(cfg.require_route_evidence, "complete-route evidence gate must be enabled in production")
     marker,_=read_json(pub,'/contents/state-pin.json?ref=gate-state-pin-v1')
     first=marker.get('status')=='uninitialized'
     require(not first or env.get('GATE_INIT_STATE')=='true','explicit first-use approval required')
@@ -129,6 +131,7 @@ def run(dest):
                  initialize=first)
     if result.publication is not None:
         validate_publication(result.publication, runtime_quarantine=cfg.runtime_quarantine)
+        gate_route_quality.verify_subscription(result.publication[2].decode("utf8"), cfg, datetime.now(timezone.utc).timestamp())
         dest.mkdir(mode=0o700)
         for name,value in zip(output.NAMES,result.publication,strict=True):
             (dest/name).write_bytes(value)

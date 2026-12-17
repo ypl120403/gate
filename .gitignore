@@ -34,3 +34,10 @@ private-decision*.json
 
 # Private local publication transaction store (keep outside repository)
 .gate-output.sqlite*
+
+# Private runtime canary and telemetry: keep outside repository
+PRIVATE_*.json
+PRIVATE_*.txt
+private-canary*.json
+private-route*.json
+private-telemetry*.json

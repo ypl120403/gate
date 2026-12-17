@@ -56,6 +56,7 @@ from gate_publish_guard import inspect_proposal, parse_policy
 import gate_member_shadow
 import gate_output_journal
 import gate_output_binding
+import gate_route_quality
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -520,6 +521,9 @@ class Config:
     pace_minutes: int = 60
     split_pace: bool = False
     runtime_quarantine: frozenset[tuple[str, int]] = frozenset()
+    require_route_evidence: bool = False
+    qualified_routes: tuple[gate_route_quality.Route, ...] = ()
+    route_publish_limit: int = 5
 
     @property
     def effective_request_limit(self) -> int:
@@ -552,6 +556,22 @@ class Config:
         edge_hosts = parse_edge_hosts(static_raw) if static_raw else []
         if not edge_hosts:
             edge_hosts = [h for h in (normalize_endpoint(x) for x in DEFAULT_EDGE_HOSTS) if h]
+
+        strict = os.environ.get("GATE_REQUIRE_ROUTE_EVIDENCE", "false").strip().lower()
+        if strict not in ("true", "false"):
+            raise ConfigError("GATE_REQUIRE_ROUTE_EVIDENCE must be true or false")
+        routes = ()
+        if strict == "true":
+            if not static_raw or not edge_hosts:
+                raise ConfigError("strict mode requires explicit operator-approved HOSTS_ENTRY")
+            try:
+                routes = gate_route_quality.eligible_routes(
+                    os.environ.get("GATE_RUNTIME_EVIDENCE_JSON", ""),
+                    os.environ.get("GATE_RUNTIME_PROFILE", ""), edge_hosts, time.time())
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                raise ConfigError("完整线路实测证据无效或缺失；零检测请求") from None
+            if not routes:
+                raise ConfigError("没有通过真实线路门禁的入口与出口组合；零检测请求")
 
         group_by = os.environ.get("GROUP_BY", "").strip().lower() or ("exit" if backend == "edgetunnel" else "registered")
         if group_by not in GROUP_BY_CHOICES:
@@ -610,6 +630,9 @@ class Config:
             pace_minutes=pace_minutes,
             split_pace=split_pace in ("true", "1"),
             runtime_quarantine=parse_runtime_quarantine(os.environ.get("GATE_RUNTIME_QUARANTINE", "")),
+            require_route_evidence=strict == "true",
+            qualified_routes=routes,
+            route_publish_limit=_env_int("GATE_ROUTE_PUBLISH_LIMIT", 5, minimum=1, maximum=10),
         )
 
 
@@ -1313,6 +1336,8 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
 
 
 def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]:
+    if cfg.require_route_evidence:
+        return list(dict.fromkeys(r.entry for r in cfg.qualified_routes))
     api_endpoints = fetch_optimal_endpoints(cfg, session)
     combined: list[str] = []
     seen: set[str] = set()
@@ -1452,9 +1477,13 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
         key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
     )
     best_by_host: dict[str, tuple[str, dict[str, Any]]] = {}
+    now = time.time()
+    def permitted(node):
+        return not runtime_quarantined(node.get("host"), node.get("port"), cfg) and (
+            not cfg.require_route_evidence or gate_route_quality.choose(cfg, node, now) is not None)
     for code, group in ordered:
         for node in group["nodes"]:
-            if runtime_quarantined(node.get("host"), node.get("port"), cfg):
+            if not permitted(node):
                 continue
             host_key = str(node.get("host") or "").lower()
             previous = best_by_host.get(host_key)
@@ -1463,7 +1492,7 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
     for code, group in ordered:
         counters: Counter[str] = Counter()
         for node in sorted(group["nodes"], key=publish_sort_key):
-            if runtime_quarantined(node.get("host"), node.get("port"), cfg):
+            if not permitted(node):
                 continue
             kind = node.get("residential")
             if kind not in limits:
@@ -1482,8 +1511,17 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
             selected.append((code, node))
 
     cap = cfg.max_publish_total
+    if cfg.require_route_evidence:
+        cap = min(cap or cfg.route_publish_limit, cfg.route_publish_limit)
     if cap > 0 and len(selected) > cap:
-        best = sorted(range(len(selected)), key=lambda i: publish_sort_key(selected[i][1]))[:cap]
+        def ranking(i):
+            node = selected[i][1]
+            if cfg.require_route_evidence:
+                route = gate_route_quality.choose(cfg, node, now)
+                return (node.get("residential") != "residential", -stability_score(node),
+                        route.latency_ms, str(node.get("host")), node.get("port"))
+            return publish_sort_key(node)
+        best = sorted(range(len(selected)), key=ranking)[:cap]
         keep = set(best)
         selected = [item for i, item in enumerate(selected) if i in keep]
     return selected
@@ -1509,7 +1547,13 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
         kind_key = node.get("residential") if node.get("residential") in ("residential", "datacenter") else "unknown"
         counters[(code, kind_key)] = counters.get((code, kind_key), 0) + 1
         kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
-        entry = edge_hosts[index % len(edge_hosts)]
+        if cfg.require_route_evidence:
+            route = gate_route_quality.choose(cfg, node, time.time())
+            if route is None or route.entry not in edge_hosts:
+                raise ConfigError("完整线路证据已过期或入口不匹配；拒绝发布")
+            entry = route.entry
+        else:
+            entry = edge_hosts[index % len(edge_hosts)]
         link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
         lines.append(f"{entry}#{sanitize_remark(f'{name}-{kind}-{counters[(code, kind_key)]:02d}')}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
@@ -1830,6 +1874,11 @@ def main(*, check_config: bool = False) -> None:
     deduped_count = len(unique_nodes)
     unique_nodes = [n for n in unique_nodes if not runtime_quarantined(n.host, n.port, cfg)]
     runtime_quarantine_count = deduped_count - len(unique_nodes)
+    if cfg.require_route_evidence:
+        now = time.time()
+        unique_nodes = [n for n in unique_nodes if gate_route_quality.choose(cfg, {"host": n.host, "port": n.port}, now)]
+        if not unique_nodes:
+            die("RUNTIME", "没有已通过完整线路实测的候选；零检测请求，不覆盖旧订阅")
     if cfg.runtime_quarantine:
         log("RUNTIME", f"隔离 {runtime_quarantine_count} 个候选端点；不送检，不参与新订阅")
         if not unique_nodes:
@@ -2060,6 +2109,11 @@ def main(*, check_config: bool = False) -> None:
     edge_hosts = get_combined_edge_hosts(cfg, fetch_session)
     # 先生成并校验订阅内容，通过后才写任何文件，避免空订阅覆盖上一份结果
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
+    if cfg.require_route_evidence and nodes_text.strip():
+        try:
+            gate_route_quality.verify_subscription(nodes_text, cfg, time.time())
+        except ValueError:
+            die("RUNTIME", "完整线路发布核验失败；保留旧订阅，旧订阅不代表安全")
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
     if nodes_count == 0:
         reason = f"检测成功 {len(success)} 个，但按当前配置筛选后订阅为空"
