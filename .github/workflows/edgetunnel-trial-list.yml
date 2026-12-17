@@ -1,0 +1,62 @@
+name: Publish isolated EdgeTunnel trial list
+on:
+  push:
+    branches:
+      - validation/edgetunnel-adaptation-20261217
+    paths:
+      - '.github/workflows/edgetunnel-trial-list.yml'
+permissions:
+  contents: read
+concurrency:
+  group: gate-edgetunnel-trial-list
+  cancel-in-progress: false
+jobs:
+  trial:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/edgetunnel-adaptation-20261217'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install existing parser dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Filter existing public list without any node probe
+        run: |
+          python - <<'PY'
+          import pathlib, urllib.request, hashlib, json
+          import gate_runtime_guard as guard
+          import vpngate
+          source = 'https://ypl120403.github.io/gate/nodes.txt'
+          with urllib.request.urlopen(source, timeout=15) as r:
+              if r.geturl() != source:
+                  raise SystemExit('unexpected source redirect')
+              raw = r.read(65537)
+          if len(raw)>65536:
+              raise SystemExit('source exceeds limit')
+          rows=[l for l in raw.decode('utf-8').splitlines() if l.strip()]
+          if not 1<=len(rows)<=100:
+              raise SystemExit('invalid source row count')
+          endpoints=guard.endpoints('\n'.join(rows))
+          quarantine=vpngate.parse_runtime_quarantine('vpn976179965.opengw.net:995,vpn133692637.opengw.net:1451')
+          kept=[row for row, endpoint in zip(rows,endpoints) if endpoint not in quarantine]
+          kept=kept[:30]
+          content='\n'.join(kept)+'\n'
+          assert guard.verify(content,quarantine)==len(kept)
+          out=pathlib.Path('trial')
+          out.mkdir(exist_ok=True)
+          (out/'nodes.txt').write_text(content,encoding='utf-8')
+          (out/'status.json').write_text(json.dumps({'source_rows':len(rows),'quarantined_rows':sum(ep in quarantine for ep in endpoints),'trial_rows':len(kept),'sha256':hashlib.sha256(content.encode()).hexdigest(),'active_probe_requests':0,'live_validated':False,'production':False},indent=2)+'\n')
+          PY
+      - name: Commit trial list to isolated branch only
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add trial/nodes.txt trial/status.json
+          if ! git diff --cached --quiet; then
+            git commit -m 'Publish filtered trial list (no active probes)'
+            git push origin HEAD:refs/heads/validation/edgetunnel-adaptation-20261217
+          fi
