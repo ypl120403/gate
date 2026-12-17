@@ -1,0 +1,9 @@
+{
+  "source_rows": 30,
+  "quarantined_rows": 0,
+  "trial_rows": 30,
+  "sha256": "d1b14ed0fda541951b5efcd43e7df7b9e1c774fbeea95e57ebaa02fe84ac7bdb",
+  "active_probe_requests": 0,
+  "live_validated": false,
+  "production": false
+}
