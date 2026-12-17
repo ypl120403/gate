@@ -1,0 +1,42 @@
+name: Gate runtime authority and credential audit
+on:
+  push:
+    branches: [validation/edgetunnel-adaptation-20261217]
+    paths: ['.github/workflows/runtime-authority-audit.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check credential presence only; never print values
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          EDGETUNNEL_UUID: ${{ secrets.EDGETUNNEL_UUID }}
+          EDGETUNNEL_PASSWORD: ${{ secrets.EDGETUNNEL_PASSWORD }}
+          DOMAIN: ${{ secrets.DOMAIN }}
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+          token=os.environ['GH_TOKEN']
+          def read(path):
+              req=urllib.request.Request('https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+path,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','Cache-Control':'no-cache'})
+              with urllib.request.urlopen(req,timeout=10) as r: return json.load(r)
+          report={'present':{k:bool(os.getenv(k)) for k in ('CF_API_TOKEN','CLOUDFLARE_API_TOKEN','EDGETUNNEL_UUID','EDGETUNNEL_PASSWORD','DOMAIN','GATE_STATE_TOKEN')},'rules':{},'active_legacy':None}
+          for branch in ('gate-budget-v1','gate-state-pin-v1'):
+              try: report['rules'][branch]=sorted({x['type'] for x in read('/rules/branches/'+branch)})
+              except Exception as exc: report['rules'][branch]=type(exc).__name__
+          try:
+              report['legacy_state']=read('/actions/workflows/check.yml')['state']
+              report['active_legacy']=sum(read('/actions/workflows/check.yml/runs?status='+s+'&per_page=1')['total_count'] for s in ('queued','in_progress','waiting','pending','requested'))
+          except Exception as exc: report['legacy_error']=type(exc).__name__
+          print(json.dumps(report))
+          PY
