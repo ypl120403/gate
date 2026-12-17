@@ -172,4 +172,4 @@ def cloud_budget(store, limit, repo, anchor, token, verified):
     authority = GitHubAuthority(repo, token)
     guarded = CloudStore(store, repo, anchor, authority)
     # Additional uncertainty margin beyond 24h + maximum one-hour send lease.
-    return Budget(guarded, limit, clock=guarded.clock, expiry_margin=60)
+    return Budget(guarded, limit, clock=guarded.clock, expiry_margin=60, hourly_cap=40)

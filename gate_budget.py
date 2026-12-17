@@ -134,11 +134,14 @@ class GitStore:
 
 
 class Budget:
-    def __init__(self, store, limit=CAP, clock=time.time, *, expiry_margin=0):
+    def __init__(self, store, limit=CAP, clock=time.time, *, expiry_margin=0, hourly_cap=None):
         if type(limit) is not int or not 1 <= limit <= CAP:
             raise BudgetError('daily limit must be 1..1000')
         if type(expiry_margin) is not int or not 0 <= expiry_margin <= 300:
             raise BudgetError("invalid time margin")
+        if hourly_cap is not None and (type(hourly_cap) is not int or not 1 <= hourly_cap <= 40):
+            raise BudgetError('invalid hourly cloud cap')
+        self.hourly_cap = hourly_cap
         self.expiry_margin = expiry_margin
         self.store, self.limit, self.clock = store, limit, clock
         self.probe_epoch = 0
@@ -182,6 +185,15 @@ class Budget:
             n = min(requested, max(0, self.limit - sum(e['count'] for e in s['entries'].values())))
             if n < minimum:
                 return None, 0, 'budget_exhausted', s['epoch']
+            if self.hourly_cap is not None:
+                # Reservations can send during their one-hour lease. Count the
+                # preceding two hours, plus clock uncertainty, to bound every
+                # actual rolling hour, across purposes and even unpaced callers.
+                recent = sum(e['count'] for e in s['entries'].values()
+                             if now-e['at'] < 2*RUN_WINDOW+self.expiry_margin)
+                n = min(n,max(0,self.hourly_cap-recent))
+                if n < minimum:
+                    return None, 0, 'hard_hourly_cap', s['epoch']
             if measurement_limit is not None:
                 # Untagged pre-upgrade reservations are charged conservatively to the subquota.
                 measured = sum(e['count'] for e in s['entries'].values() if e.get('purpose', 'legacy') != 'detection')
