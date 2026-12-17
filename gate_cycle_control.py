@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 import base64
 import uuid
 
+from gate_budget import BudgetError
 import gate_route_evidence as evidence
 import gate_route_quality as quality
 import gate_client_canary as canary
@@ -112,6 +113,7 @@ def cycle(state,candidates,*,profile,now,measure,attest,quarantine=(),limit=1,cl
     blocked=set(quarantine)
     attempted=0
     success=0
+    deferred=False
     seen=set()
     for c in candidates:
         if attempted>=limit: break
@@ -129,6 +131,10 @@ def cycle(state,candidates,*,profile,now,measure,attest,quarantine=(),limit=1,cl
                 raise ValueError('candidate measurement identity mismatch')
             telemetry=attest(report)
             accepted=evidence.assemble(report,telemetry,now=clock())
+        except BudgetError:
+            # Budget refusal is not a route failure; retain prior fresh evidence.
+            deferred=True
+            break
         except (OSError,ValueError,TypeError,KeyError,RuntimeError):
             # Do not retain older success for a route that has just failed.
             accepted=None
@@ -150,6 +156,11 @@ def cycle(state,candidates,*,profile,now,measure,attest,quarantine=(),limit=1,cl
         if (r['host'],r['port']) in blocked or r['evidence'] is None: continue
         if quality.eligible_routes(json.dumps(r['evidence']),profile,[r['entry']],current):
             selected.append(r['evidence']['routes'][0])
+    selected.sort(key=lambda r:(sorted(s['ttfb_ms'] for s in r['samples'])[len(r['samples'])//2],key(r)))
+    unique={}
+    for r in selected:
+        unique.setdefault((r['host'],r['port']),r)
+    selected=list(unique.values())[:5]
     qualified={'version':1,'profile':profile,'routes':selected}
     if selected:
         # Apply the existing exact-route admission policy to the combined set.
@@ -157,7 +168,7 @@ def cycle(state,candidates,*,profile,now,measure,attest,quarantine=(),limit=1,cl
     new={'version':1,'profile':profile,'records':retained}
     validate_state(new,profile,current)
     return new,qualified if selected else None,{'attempted':attempted,'accepted':success,
-         'fresh_evidence_routes':len(selected),'publication_authorized':False,
+         'fresh_evidence_routes':len(selected),'publication_authorized':False,'budget_deferred':deferred,
          'decision':'stage_for_production_guard' if selected else 'retain_previous_with_warning'}
 
 
