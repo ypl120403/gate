@@ -19,6 +19,7 @@ from gate_publish_guard import parse_policy
 from gate_planner import scope_for
 import gate_remote_state as remote
 import gate_output_journal as output
+import gate_runtime_guard as runtime_guard
 import vpngate
 
 SHA = re.compile(r'[0-9a-f]{40}')
@@ -82,12 +83,14 @@ def verify_authority(api, private_api, env):
     return stamp2
 
 
-def validate_publication(items, now=None):
+def validate_publication(items, now=None, *, runtime_quarantine=None):
     require(isinstance(items,tuple) and len(items)==3 and all(isinstance(x,bytes) and 0<len(x)<=10*1024*1024 for x in items),'invalid publication bytes')
     data=json.loads(items[0]); items[1].decode('utf8'); text=items[2].decode('utf8')
     lines=[x for x in text.splitlines() if x.strip()]
     count=data['stats']['published']
     require(type(count) is int and 1<=count<=1000 and count==len(lines),'publication count mismatch')
+    if runtime_quarantine is not None:
+        require(runtime_guard.verify(text, runtime_quarantine) == count, 'native subscription count mismatch')
     generated=datetime.strptime(data['generated_at'],'%Y-%m-%d %H:%M:%S UTC').replace(tzinfo=timezone.utc)
     age=(now or datetime.now(timezone.utc))-generated
     require(-timedelta(minutes=5)<=age<=timedelta(hours=2),'staged publication too old')
@@ -125,7 +128,7 @@ def run(dest):
                  anchor=env['GATE_PIN_ANCHOR'],scope=scope,policy=policy,as_of=stamp,task=task,
                  initialize=first)
     if result.publication is not None:
-        validate_publication(result.publication)
+        validate_publication(result.publication, runtime_quarantine=cfg.runtime_quarantine)
         dest.mkdir(mode=0o700)
         for name,value in zip(output.NAMES,result.publication,strict=True):
             (dest/name).write_bytes(value)
