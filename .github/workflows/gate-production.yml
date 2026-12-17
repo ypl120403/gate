@@ -16,6 +16,8 @@ concurrency:
   cancel-in-progress: false
 env:
   MAX_PUBLISH_TOTAL: ${{ vars.MAX_PUBLISH_TOTAL || '30' }}
+  # Conservative incident default; override only after controlled recovery evidence.
+  GATE_RUNTIME_QUARANTINE: ${{ vars.GATE_RUNTIME_QUARANTINE || 'vpn976179965.opengw.net:995,vpn133692637.opengw.net:1451' }}
   CHECK_REQUEST_BUDGET: '40'
   GATE_DAILY_REQUEST_LIMIT: '1000'
   GATE_CLOUD_BUDGET: 'true'
