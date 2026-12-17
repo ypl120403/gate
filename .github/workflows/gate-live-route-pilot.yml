@@ -1,0 +1,52 @@
+name: Gate isolated live route pilot
+on:
+  push:
+    branches: [validation/edgetunnel-adaptation-20261217]
+    paths: ['.github/workflows/gate-live-route-pilot.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: gate-production-exclusive
+  cancel-in-progress: false
+jobs:
+  pilot:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/edgetunnel-adaptation-20261217'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install test runtime and verify pinned upstream client
+        run: |
+          set -euo pipefail
+          python -m pip install -r requirements.txt websocket-client==1.8.0
+          curl --proto '=https' --tlsv1.2 --retry 0 -fsSL https://github.com/XTLS/Xray-core/releases/download/v26.10.21/Xray-linux-64.zip -o "$RUNNER_TEMP/xray.zip"
+          echo "0eec3ed4163c273d8c8bf821f7d219e257921cf584aa3fb970715e458e631978  $RUNNER_TEMP/xray.zip" | sha256sum --check
+          unzip -p "$RUNNER_TEMP/xray.zip" xray > "$RUNNER_TEMP/gate-xray"
+          chmod 700 "$RUNNER_TEMP/gate-xray"
+          "$RUNNER_TEMP/gate-xray" version
+      - name: Execute one fresh candidate pilot or report real blocker
+        env:
+          GATE_CF_TAIL_TOKEN: ${{ secrets.GATE_CF_TAIL_TOKEN }}
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+          DOMAIN: ${{ secrets.DOMAIN }}
+          GATE_PILOT_XRAY: ${{ runner.temp }}/gate-xray
+          GATE_RUNTIME_QUARANTINE: 'vpn976179965.opengw.net:995,vpn133692637.opengw.net:1451,vpn658559967.opengw.net:995'
+          CHECK_REQUEST_BUDGET: '40'
+          GATE_DAILY_REQUEST_LIMIT: '1000'
+        run: python gate_live_pilot.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sanitized-live-pilot-status
+          path: pilot-status.json
+          if-no-files-found: warn
