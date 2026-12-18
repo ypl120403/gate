@@ -1,0 +1,71 @@
+name: Gate isolated paired request-cost pilot
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: gate-production-exclusive
+  cancel-in-progress: false
+jobs:
+  pilot:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/gate-full-rc-20261218'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install test runtime and verify pinned upstream client
+        run: |
+          set -euo pipefail
+          python -m pip install -r requirements.txt websocket-client==1.8.0
+          curl --proto '=https' --tlsv1.2 --retry 0 -fsSL https://github.com/XTLS/Xray-core/releases/download/v26.10.21/Xray-linux-64.zip -o "$RUNNER_TEMP/xray.zip"
+          echo "0eec3ed4163c273d8c8bf821f7d219e257921cf584aa3fb970715e458e631978  $RUNNER_TEMP/xray.zip" | sha256sum --check
+          unzip -p "$RUNNER_TEMP/xray.zip" xray > "$RUNNER_TEMP/gate-xray"
+          chmod 700 "$RUNNER_TEMP/gate-xray"
+          "$RUNNER_TEMP/gate-xray" version
+      - name: Paired native versus Gate (manual only)
+        env:
+          GATE_CF_TAIL_TOKEN: ${{ secrets.GATE_CF_TAIL_TOKEN }}
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+          GATE_CHAIN_LINK: ${{ secrets.GATE_CHAIN_LINK }}
+          GATE_NATIVE_CONTROL_LINK: ${{ secrets.GATE_NATIVE_CONTROL_LINK }}
+          GATE_EXPECTED_EXIT: ${{ secrets.GATE_EXPECTED_EXIT }}
+          GATE_PILOT_XRAY: ${{ runner.temp }}/gate-xray
+          GATE_RUNTIME_QUARANTINE: 'vpn976179965.opengw.net:995,vpn133692637.opengw.net:1451,vpn658559967.opengw.net:995'
+          CHECK_REQUEST_BUDGET: '40'
+          GATE_DAILY_REQUEST_LIMIT: '1000'
+        run: |
+          set -euo pipefail
+          code=0
+          python gate_paired_pilot.py --authorized --output "$RUNNER_TEMP/paired-private.json" || code=$?
+          python - "$RUNNER_TEMP/paired-private.json" <<'PYCODE'
+          import pathlib,sys,json
+          p=pathlib.Path(sys.argv[1])
+          result={'strict_release_authorized':False,'phase':'refused_or_missing'}
+          if p.exists():
+              d=json.loads(p.read_text())
+              result={'phase':'paired_observation','strict_release_authorized':False,
+                      'deployment_unchanged':d['deployment_unchanged'],
+                      'all_planned_samples_observed':d['all_planned_samples_observed'],
+                      'arms':{k:{'successes':sum(r['ok'] for r in v['report']['samples']),
+                                 'observed_invocations':v['observation']['telemetry']['requests'],
+                                 'exhaustive':False} for k,v in d['arms'].items()}}
+              p.unlink()
+          pathlib.Path('paired-status.json').write_text(json.dumps(result,indent=2))
+          print(json.dumps(result))
+          PYCODE
+          exit "$code"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sanitized-paired-pilot-status
+          path: paired-status.json
+          if-no-files-found: warn

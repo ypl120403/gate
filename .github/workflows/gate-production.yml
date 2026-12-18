@@ -20,6 +20,8 @@ env:
   GATE_RUNTIME_QUARANTINE: ${{ vars.GATE_RUNTIME_QUARANTINE || 'vpn976179965.opengw.net:995,vpn133692637.opengw.net:1451' }}
   # Strict mode requires actual controlled evidence; never fall back to arbitrary ingress.
   GATE_REQUIRE_ROUTE_EVIDENCE: 'true'
+  GATE_STABLE_ROUTE_ID: 'true'
+  GATE_REQUIRE_NATIVE_CONTROL: 'true'
   GATE_ROUTE_PUBLISH_LIMIT: ${{ vars.GATE_ROUTE_PUBLISH_LIMIT || '5' }}
   GATE_RUNTIME_PROFILE: ${{ vars.GATE_RUNTIME_PROFILE }}
   HOSTS_ENTRY: ${{ vars.HOSTS_ENTRY }}
@@ -57,6 +59,7 @@ jobs:
           DOMAIN: ${{ secrets.DOMAIN }}
           EDGETUNNEL_PASSWORD: ${{ secrets.EDGETUNNEL_PASSWORD }}
           GATE_RUNTIME_EVIDENCE_JSON: ${{ secrets.GATE_RUNTIME_EVIDENCE_JSON }}
+          GATE_NATIVE_CONTROL_JSON: ${{ secrets.GATE_NATIVE_CONTROL_JSON }}
         run: python vpngate.py --check-config
   check:
     if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/main' && vars.GATE_PRODUCTION_ENABLED == 'true' && (github.event_name == 'schedule' || !inputs.config_only)
@@ -82,6 +85,7 @@ jobs:
           DOMAIN: ${{ secrets.DOMAIN }}
           EDGETUNNEL_PASSWORD: ${{ secrets.EDGETUNNEL_PASSWORD }}
           GATE_RUNTIME_EVIDENCE_JSON: ${{ secrets.GATE_RUNTIME_EVIDENCE_JSON }}
+          GATE_NATIVE_CONTROL_JSON: ${{ secrets.GATE_NATIVE_CONTROL_JSON }}
           GATE_GITHUB_TOKEN: ${{ github.token }}
           GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
         run: python gate_production.py --output staged-public

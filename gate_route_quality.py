@@ -43,7 +43,7 @@ def unique(pairs):
     return result
 
 
-def eligible_routes(raw, profile, entries, now):
+def eligible_routes(raw, profile, entries, now, *, native_control_raw=None, require_native_control=False):
     """Return one qualified route per exact SSTP endpoint; unknown is not good.
 
     Require an explicitly trusted private report, profile match, independent
@@ -61,6 +61,8 @@ def eligible_routes(raw, profile, entries, now):
         raise ValueError('runtime evidence profile/schema mismatch')
     if not isinstance(data['routes'], list) or not 1 <= len(data['routes']) <= MAX_ROUTES:
         raise ValueError('invalid runtime evidence routes')
+    import gate_request_cost as cost
+    controls = cost.load_controls(native_control_raw, profile) if require_native_control else {}
     allowed = set(entries)
     seen = set()
     best = {}
@@ -116,9 +118,23 @@ def eligible_routes(raw, profile, entries, now):
             good = False
         if not good or entry not in allowed:
             continue
-        route=Route(entry,host,port,stamps[-1],sorted(times)[len(times)//2],stamps[0]+MAX_AGE)
+        if require_native_control and not cost.compare(row, controls, now):
+            continue
+        # Both control and chain results must remain fresh. The native
+        # samples can predate the chain, so use the earliest sample.
+        valid_until = stamps[0]+MAX_AGE
+        if require_native_control:
+            native = controls[cost.route_digest(row)]
+            valid_until = min(valid_until, native['telemetry']['start']+MAX_AGE)
+        route=Route(entry,host,port,stamps[-1],sorted(times)[len(times)//2],valid_until)
         old=best.get((host,port))
-        if old is None or (route.latency_ms, -route.observed_at, route.entry) < (old.latency_ms,-old.observed_at,old.entry):
+        # With paired admission, do not rotate otherwise-qualified entries
+        # every hour merely because of a small latency fluctuation.
+        if require_native_control:
+            better = old is None or route.entry < old.entry
+        else:
+            better = old is None or (route.latency_ms, -route.observed_at, route.entry) < (old.latency_ms,-old.observed_at,old.entry)
+        if better:
             best[(host,port)]=route
     return tuple(sorted(best.values(),key=lambda x:(x.host,x.port)))
 
@@ -139,6 +155,10 @@ def verify_subscription(text, cfg, now):
         r=choose(cfg,{'host':host,'port':port},now)
         if not r or line.split('#',1)[0] != r.entry:
             raise ValueError('unqualified or expired complete route in publication')
+        if cfg.stable_route_identity:
+            import vpngate
+            if line.split('#', 1)[1].split('$', 1)[0] != vpngate.stable_route_remark(r.entry, host, port):
+                raise ValueError('unstable complete route identity')
     if not parsed:
         raise ValueError('no qualified routes')
     return len(parsed)

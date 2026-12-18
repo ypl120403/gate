@@ -22,8 +22,8 @@ class TailError(RuntimeError):
     pass
 
 class ScopedEvents:
-    def __init__(self,host,path,nonce):
-        if not re.fullmatch('[0-9a-f]{32}',nonce) or not path.startswith('/video/'):
+    def __init__(self,host,path,nonce,*,native_control=False):
+        if not re.fullmatch('[0-9a-f]{32}',nonce) or not (path=='/' if native_control else path.startswith('/video/')):
             raise ValueError('invalid controlled scope')
         self.host,self.path,self.nonce=host,path,nonce
         self.rows=[]

@@ -30,7 +30,7 @@ SAMPLES = 3
 GAP = 61
 
 
-def parse_link(link, own_host, deployment):
+def parse_link(link, own_host, deployment, *, native_control=False):
     if not isinstance(link,str) or len(link)>16384 or any(ord(c)<32 for c in link):
         raise ValueError('invalid native link')
     p=urlsplit(link)
@@ -48,16 +48,23 @@ def parse_link(link, own_host, deployment):
         q.get('allowInsecure','0') not in ('0','false') or not deployment or len(deployment)>128):
         raise ValueError('route not bound to authorized project or unsupported settings')
     path=q.get('path','')
-    if not path.startswith('/video/') or '?' in path or '#' in path or '\\' in path:
-        raise ValueError('only canonical native chain path supported; early-data/random-path not supported')
-    raw=base64.b64decode(unquote(path[7:]),validate=True)
-    key=ident.encode()
-    d=json.loads(bytes(x^key[i%len(key)] for i,x in enumerate(raw)))
-    if not isinstance(d,dict): raise ValueError('invalid decoded route')
-    host=d.get('hostname'); port=d.get('port')
-    if (d.get('type')!='sstp' or d.get('username')!='vpn' or d.get('password')!='vpn' or
-        vpngate.normalize_hostname(host)!=host or type(port) is not int or not 1<=port<=65535):
-        raise ValueError('native SSTP identity mismatch')
+    if native_control:
+        # Deliberately support only the unambiguous native root path.
+        # Custom path/proxyIP/early-data controls require separate validation.
+        if path != '/':
+            raise ValueError('control requires original unchained root path')
+        host, port = None, None
+    else:
+        if not path.startswith('/video/') or '?' in path or '#' in path or '\\' in path:
+            raise ValueError('only canonical native chain path supported; early-data/random-path not supported')
+        raw=base64.b64decode(unquote(path[7:]),validate=True)
+        key=ident.encode()
+        d=json.loads(bytes(x^key[i%len(key)] for i,x in enumerate(raw)))
+        if not isinstance(d,dict): raise ValueError('invalid decoded route')
+        host=d.get('hostname'); port=d.get('port')
+        if (d.get('type')!='sstp' or d.get('username')!='vpn' or d.get('password')!='vpn' or
+            vpngate.normalize_hostname(host)!=host or type(port) is not int or not 1<=port<=65535):
+            raise ValueError('native SSTP identity mismatch')
     entry=vpngate.normalize_endpoint(f'[{p.hostname}]:{p.port}' if ':' in p.hostname else f'{p.hostname}:{p.port}')
     if not entry: raise ValueError('invalid entry')
     tls={'serverName':own_host,'allowInsecure':False}

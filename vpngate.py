@@ -19,6 +19,7 @@ import gate_staging
 import argparse
 import base64
 import csv
+import hashlib
 import io
 import ipaddress
 import json
@@ -76,7 +77,7 @@ def build_info():
     sha = os.getenv("GITHUB_SHA", "")
     run = os.getenv("GITHUB_RUN_ID", "")
     return {
-        "version": "2.0.0-E-private-store-candidate",
+        "version": "2.0.0-full-request-control-rc1",
         "commit": sha[:12] if re.fullmatch("[0-9a-f]{40}", sha) else "",
         "run_id": run if re.fullmatch("[0-9]{1,20}", run) else "",
     }
@@ -524,6 +525,8 @@ class Config:
     require_route_evidence: bool = False
     qualified_routes: tuple[gate_route_quality.Route, ...] = ()
     route_publish_limit: int = 5
+    stable_route_identity: bool = False
+    require_native_control: bool = False
 
     @property
     def effective_request_limit(self) -> int:
@@ -560,6 +563,12 @@ class Config:
         strict = os.environ.get("GATE_REQUIRE_ROUTE_EVIDENCE", "false").strip().lower()
         if strict not in ("true", "false"):
             raise ConfigError("GATE_REQUIRE_ROUTE_EVIDENCE must be true or false")
+        stable = os.environ.get("GATE_STABLE_ROUTE_ID", "false").strip().lower()
+        paired = os.environ.get("GATE_REQUIRE_NATIVE_CONTROL", "false").strip().lower()
+        if stable not in ("true", "false") or paired not in ("true", "false"):
+            raise ConfigError("invalid stable identity or native control setting")
+        if paired == "true" and (strict != "true" or stable != "true"):
+            raise ConfigError("native control requires strict evidence and stable identity")
         routes = ()
         if strict == "true":
             if not static_raw or not edge_hosts:
@@ -567,7 +576,9 @@ class Config:
             try:
                 routes = gate_route_quality.eligible_routes(
                     os.environ.get("GATE_RUNTIME_EVIDENCE_JSON", ""),
-                    os.environ.get("GATE_RUNTIME_PROFILE", ""), edge_hosts, time.time())
+                    os.environ.get("GATE_RUNTIME_PROFILE", ""), edge_hosts, time.time(),
+                    native_control_raw=os.environ.get("GATE_NATIVE_CONTROL_JSON", ""),
+                    require_native_control=paired == "true")
             except (ValueError, TypeError, OverflowError, RecursionError):
                 raise ConfigError("完整线路实测证据无效或缺失；零检测请求") from None
             if not routes:
@@ -632,6 +643,8 @@ class Config:
             runtime_quarantine=parse_runtime_quarantine(os.environ.get("GATE_RUNTIME_QUARANTINE", "")),
             require_route_evidence=strict == "true",
             qualified_routes=routes,
+            stable_route_identity=stable == "true",
+            require_native_control=paired == "true",
             route_publish_limit=_env_int("GATE_ROUTE_PUBLISH_LIMIT", 5, minimum=1, maximum=10),
         )
 
@@ -1536,6 +1549,16 @@ def estimate_client_load(lines: int) -> dict[int, int]:
     return {minutes: lines * (1440 // minutes) for minutes in TEST_INTERVALS_MIN}
 
 
+def stable_route_remark(entry: str, host: str, port: int) -> str:
+    key = f"{entry}\0{host.lower()}\0{port}".encode()
+    return "Gate-" + hashlib.sha256(key).hexdigest()[:20]
+
+
+def stable_entry(edge_hosts: list[str], host: str, port: int) -> str:
+    """Rendezvous hashing: order-independent, minimal remapping on pool changes."""
+    return max(set(edge_hosts), key=lambda entry: (stable_route_remark(entry, host, port), entry))
+
+
 def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -> str:
     if not edge_hosts:
         raise ConfigError("优选入口池为空，无法生成 nodes.txt")
@@ -1552,10 +1575,16 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             if route is None or route.entry not in edge_hosts:
                 raise ConfigError("完整线路证据已过期或入口不匹配；拒绝发布")
             entry = route.entry
+        elif cfg.stable_route_identity:
+            entry = stable_entry(edge_hosts, node['host'], node['port'])
         else:
             entry = edge_hosts[index % len(edge_hosts)]
         link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
-        lines.append(f"{entry}#{sanitize_remark(f'{name}-{kind}-{counters[(code, kind_key)]:02d}')}${link}")
+        remark = (stable_route_remark(entry, node['host'], node['port']) if cfg.stable_route_identity
+                  else sanitize_remark(f'{name}-{kind}-{counters[(code, kind_key)]:02d}'))
+        lines.append(f"{entry}#{remark}${link}")
+    if cfg.stable_route_identity:
+        lines.sort()
     return "\n".join(lines) + ("\n" if lines else "")
 
 

@@ -100,10 +100,11 @@ def validate_publication(items, now=None, *, runtime_quarantine=None):
 def run(dest):
     env=os.environ
     policy=config_gate(env)
+    cfg=vpngate.Config.load(); scope=scope_for(cfg)
+    require(cfg.require_route_evidence and cfg.require_native_control and cfg.stable_route_identity,
+            "complete-route, paired native control and stable identity gates must be enabled in production")
     pub=GitHubAuthority(remote.PUBLIC,env['GATE_GITHUB_TOKEN']); priv=GitHubAuthority(remote.PRIVATE,env['GATE_STATE_TOKEN'])
     stamp=verify_authority(pub,priv,env)
-    cfg=vpngate.Config.load(); scope=scope_for(cfg)
-    require(cfg.require_route_evidence, "complete-route evidence gate must be enabled in production")
     marker,_=read_json(pub,'/contents/state-pin.json?ref=gate-state-pin-v1')
     first=marker.get('status')=='uninitialized'
     require(not first or env.get('GATE_INIT_STATE')=='true','explicit first-use approval required')
