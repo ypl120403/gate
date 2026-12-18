@@ -8,7 +8,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   pilot:
-    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/gate-full-rc-20261218'
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/development/gate-2-control'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:

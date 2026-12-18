@@ -71,12 +71,15 @@ class ScopedEvents:
             and start<=report['started_at']<=report['finished_at']<=end)
         t={'start':start,'end':end,'complete':False,'requests':len(rows),
            'cpu_errors':sum(r['outcome']=='exceededCpu' for r in rows),
-           'disconnect_errors':sum(r['outcome'] in ('canceled','clientDisconnected','streamDisconnected') for r in rows)}
+           'disconnect_errors':sum(r['outcome'] in ('canceled','clientDisconnected','streamDisconnected','responseStreamDisconnected') for r in rows)}
         # No automatic elevation of a live-tail stream to an exhaustive log
         # attestation. A separate completeness source is required for strict release.
         return {'scope':{'profile':report['profile'],'route':report['route'],
                  'report_sha256':hashlib.sha256(json.dumps(report,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()},
                 'telemetry':t,'all_planned_samples_observed':covered,
+                'resource_exceeded':sum(r['outcome']=='exceededResources' for r in rows),
+                'internal_errors':sum(r['outcome']=='internalError' for r in rows),
+                'sample_counts':[sum(r['sample']==str(i) for r in rows) for i in range(1,4)],
                 'exhaustive_invocation_count_verified':False,'strict_release_authorized':False}
 
 class PagesTail:

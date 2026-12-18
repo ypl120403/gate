@@ -28,6 +28,7 @@ class Route:
     observed_at: float
     latency_ms: float
     valid_until: float
+    expected_exit: str | None = None
 
 
 def number(value, low, high):
@@ -126,7 +127,7 @@ def eligible_routes(raw, profile, entries, now, *, native_control_raw=None, requ
         if require_native_control:
             native = controls[cost.route_digest(row)]
             valid_until = min(valid_until, native['telemetry']['start']+MAX_AGE)
-        route=Route(entry,host,port,stamps[-1],sorted(times)[len(times)//2],valid_until)
+        route=Route(entry,host,port,stamps[-1],sorted(times)[len(times)//2],valid_until,str(expected))
         old=best.get((host,port))
         # With paired admission, do not rotate otherwise-qualified entries
         # every hour merely because of a small latency fluctuation.
@@ -142,6 +143,18 @@ def eligible_routes(raw, profile, entries, now, *, native_control_raw=None, requ
 def choose(cfg, node, now):
     for r in cfg.qualified_routes:
         if (r.host,r.port)==(str(node.get('host','')).lower(),node.get('port')) and r.observed_at <= now <= r.valid_until:
+            # Candidate preselection and nodes.txt carry only the endpoint.
+            # A Worker result includes exit, even when it could not resolve it.
+            if "exit" in node:
+                observed = node["exit"]
+                ip = observed.get("ip") if isinstance(observed, dict) else None
+                if not isinstance(ip, str) or not r.expected_exit:
+                    return None
+                try:
+                    if str(ipaddress.ip_address(ip)) != r.expected_exit:
+                        return None
+                except ValueError:
+                    return None
             return r
     return None
 

@@ -1,0 +1,63 @@
+import copy
+import socket
+
+import pytest
+
+import gate_single_dial as dial
+
+
+def config():
+    return {
+        "protocol": "vless",
+        "settings": {"vnext": [{"address": "edge.invalid", "port": 443}]},
+        "streamSettings": {
+            "network": "ws",
+            "security": "tls",
+            "tlsSettings": {"serverName": "edge.invalid", "allowInsecure": False},
+            "wsSettings": {"headers": {"Host": "edge.invalid"}, "path": "/fixture"},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "ip", ["127.0.0.1", "10.0.0.1", "169.254.169.254", "224.0.0.1", "::1", "fc00::1", "::ffff:127.0.0.1"]
+)
+def test_disallow_non_public(monkeypatch, ip):
+    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    addr = (ip, 443, 0, 0) if family == socket.AF_INET6 else (ip, 443)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(family, 1, 6, "", addr)])
+    with pytest.raises(ValueError):
+        dial._resolve("edge.invalid", 443)
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_loopback_single_connection(monkeypatch, armed):
+    conf = config()
+    original = copy.deepcopy(conf["streamSettings"])
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(1)
+        monkeypatch.setattr(dial, "_resolve", lambda *a: (socket.AF_INET, server.getsockname()))
+        with dial.single_dial(conf) as arm:
+            assert conf["streamSettings"] == original
+            row = conf["settings"]["vnext"][0]
+            endpoint = (row["address"], row["port"])
+            assert endpoint[0] == "127.0.0.1"
+            if armed:
+                arm()
+            with socket.create_connection(endpoint, timeout=1) as client:
+                if armed:
+                    with server.accept()[0] as peer:
+                        peer.settimeout(1)
+                        client.sendall(b"a")
+                        assert peer.recv(1) == b"a"
+                        peer.sendall(b"b")
+                        assert client.recv(1) == b"b"
+                else:
+                    assert client.recv(1) == b""
+                with pytest.raises(OSError):
+                    socket.create_connection(endpoint, timeout=0.3)
+        server.settimeout(0.1)
+        with pytest.raises(socket.timeout):
+            server.accept()

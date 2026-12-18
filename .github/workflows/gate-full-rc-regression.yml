@@ -2,7 +2,7 @@ name: Isolated full Gate request-control regression
 on:
   push:
     branches:
-      - validation/gate-full-rc-20261218
+      - development/gate-2-control
 permissions:
   contents: read
 concurrency:
@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   regression:
-    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/validation/gate-full-rc-20261218'
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/development/gate-2-control'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     strategy:

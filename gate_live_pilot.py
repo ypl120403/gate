@@ -25,6 +25,7 @@ import gate_client_canary as canary
 import gate_cycle_control as cycle
 import gate_measure as measure
 import gate_pages_tail as tail
+from gate_single_dial import single_dial
 import gate_production as production
 from gate_budget import GitStore
 from gate_budget_cloud import GitHubAuthority
@@ -81,7 +82,7 @@ def probe_one(core,outbound,nonce,index,url):
     conf=copy.deepcopy(outbound)
     conf['streamSettings']['wsSettings']['headers'].update({'X-Gate-Run':nonce,'X-Gate-Sample':str(index)})
     clean={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','LC_ALL','TMPDIR','SYSTEMROOT')}
-    with tempfile.TemporaryDirectory(prefix='gate-live-pilot-') as tmp:
+    with single_dial(conf) as arm, tempfile.TemporaryDirectory(prefix='gate-live-pilot-') as tmp:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
         path=Path(tmp)/'config.json'
@@ -96,7 +97,14 @@ def probe_one(core,outbound,nonce,index,url):
                     break
                 except OSError:time.sleep(.2)
             else:raise ValueError('client startup timeout')
-            with patch.dict(os.environ,clean,clear=True):
+            send = measure._curl_sample
+
+            def authorized_send(*args, **kwargs):
+                # measure.sample checks the thread-local reservation first.
+                arm()
+                return send(*args, **kwargs)
+
+            with patch.dict(os.environ,clean,clear=True), patch.object(measure, '_curl_sample', authorized_send):
                 return measure.sample(url,'ip',port)
         finally:
             if proc.poll() is None:

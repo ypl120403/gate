@@ -100,14 +100,14 @@ def run(status,env=os.environ):
     measure.check_curl()
     budget=configured_budget(GitStore('.',init=False),1000,Path('public'))
     started,mono=time.time(),time.monotonic()
-    lease,n,reason=budget.reserve(CHARGE,minimum=CHARGE,pace_seconds=3600,purpose='detection')
+    lease,n,reason=budget.reserve(CHARGE,minimum=CHARGE,pace_seconds=3600,purpose='measurement',measurement_limit=100)
     if not lease or n!=CHARGE:
         status['phase']='budget_deferred';status['budget_reason']=reason;return 2
     status['reserved']=n
     success=False
     try:
         node=nodes[0]
-        result,attempts=check_worker(cfg,node,budget,lease,n,started,mono)
+        result,attempts=check_worker(cfg,node,budget,lease,2,started,mono)
         status['detector_attempts']=attempts
         status['detector_success']=result.get('success') is True
         status['detector_failure_code']=result.get('failure_code')

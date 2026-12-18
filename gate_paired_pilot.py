@@ -72,7 +72,7 @@ def collect(probe, expected_exit, *, now=time.time, sleep=time.sleep):
 
 def run(args, env=os.environ):
     if (env.get('GITHUB_ACTIONS')!='true' or env.get('GITHUB_REPOSITORY')!=live.REPO
-            or env.get('GITHUB_REF')!='refs/heads/validation/gate-full-rc-20261218'):
+            or env.get('GITHUB_REF')!='refs/heads/development/gate-2-control'):
         raise ValueError('isolated approved runner required')
     for key in ('GATE_CF_TAIL_TOKEN','GATE_GITHUB_TOKEN','GATE_STATE_TOKEN','GATE_CHAIN_LINK',
                 'GATE_NATIVE_CONTROL_LINK','GATE_EXPECTED_EXIT','GATE_PILOT_XRAY'):

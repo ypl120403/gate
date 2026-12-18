@@ -13,7 +13,7 @@ import re
 import time
 from unittest.mock import patch
 
-from gate_budget import validate
+from gate_budget import validate, has_live_reservation
 from gate_budget_cloud import GitHubAuthority
 from gate_publish_guard import parse_policy
 from gate_planner import scope_for
@@ -59,7 +59,7 @@ def read_json(api, path):
     return json.loads(base64.b64decode(result['content'])), stamp
 
 
-def verify_authority(api, private_api, env):
+def verify_authority(api, private_api, env, *, include_ledger=False):
     # Read-only; no reset or repair. Effective rules are necessary, not a full
     # operator proof of every possible writer/bypass actor.
     for branch in ('gate-budget-v1','gate-state-pin-v1'):
@@ -80,8 +80,8 @@ def verify_authority(api, private_api, env):
     marker=ledger.get('cloud_authority',{})
     require(marker.get('repo')==remote.PUBLIC and marker.get('anchor')==env['GATE_CLOUD_ANCHOR'], 'budget migration not verified')
     require(ledger['cooldown']<=stamp2,'recovery quarantine or cooldown still active')
-    require(not any(e['active'] for e in ledger['entries'].values()), 'outstanding reservation requires review')
-    return stamp2
+    require(not has_live_reservation(ledger,stamp2), 'outstanding reservation requires review')
+    return (stamp2, ledger) if include_ledger else stamp2
 
 
 def validate_publication(items, now=None, *, runtime_quarantine=None):
@@ -100,11 +100,15 @@ def validate_publication(items, now=None, *, runtime_quarantine=None):
 def run(dest):
     env=os.environ
     policy=config_gate(env)
+    pub=GitHubAuthority(remote.PUBLIC,env['GATE_GITHUB_TOKEN']); priv=GitHubAuthority(remote.PRIVATE,env['GATE_STATE_TOKEN'])
+    from gate_ops import apply_settings
+    stamp,ledger=verify_authority(pub,priv,env,include_ledger=True)
+    if not apply_settings(ledger,env,stamp):
+        print("Paused or not due. No probe or publication.")
+        return "",False
     cfg=vpngate.Config.load(); scope=scope_for(cfg)
     require(cfg.require_route_evidence and cfg.require_native_control and cfg.stable_route_identity,
             "complete-route, paired native control and stable identity gates must be enabled in production")
-    pub=GitHubAuthority(remote.PUBLIC,env['GATE_GITHUB_TOKEN']); priv=GitHubAuthority(remote.PRIVATE,env['GATE_STATE_TOKEN'])
-    stamp=verify_authority(pub,priv,env)
     marker,_=read_json(pub,'/contents/state-pin.json?ref=gate-state-pin-v1')
     first=marker.get('status')=='uninitialized'
     require(not first or env.get('GATE_INIT_STATE')=='true','explicit first-use approval required')
@@ -112,7 +116,9 @@ def run(dest):
     public=remote.Remote('https://github.com/'+remote.PUBLIC+'.git',token=env['GATE_GITHUB_TOKEN'],repository=remote.PUBLIC)
     private=remote.Remote('https://github.com/'+remote.PRIVATE+'.git',token=env['GATE_STATE_TOKEN'],repository=remote.PRIVATE)
     def task(work):
-        verify_authority(pub,priv,env)
+        current,latest=verify_authority(pub,priv,env,include_ledger=True)
+        require(latest.get("operator")==ledger.get("operator") and apply_settings(latest,dict(env),current),
+                "operator controls changed before transaction")
         settings={'PUBLIC_DIR':str(work/'public'),'HISTORY_FILE':str(work/'history.json'),
                   'GATE_SHADOW_JOURNAL':str(work/'observations.sqlite'),
                   'GATE_LOCAL_OUTPUT_JOURNAL':str(work/'output.sqlite'),

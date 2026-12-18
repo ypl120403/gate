@@ -5,10 +5,27 @@ on:
     - cron: '47 * * * *'
   workflow_dispatch:
     inputs:
-      config_only:
-        description: '仅配置检查，不检测或发布'
-        type: boolean
-        default: true
+      operation:
+        description: '管理操作。修改配置时将同时写入下列四项参数。'
+        type: choice
+        options: [status, preview, check, pause, resume, configure]
+        default: status
+      minutes:
+        description: '最短自动检测间隔（分钟，30–120，按小时调度）'
+        type: number
+        default: 60
+      max_publish:
+        description: '最大发布数（1–1000）'
+        type: number
+        default: 30
+      min_publish:
+        description: '最低发布数（1–1000）'
+        type: number
+        default: 1
+      success_pct:
+        description: '最低 Worker 成功率（百分比）'
+        type: number
+        default: 0
 permissions:
   contents: read
 concurrency:
@@ -42,8 +59,34 @@ env:
   GATE_INIT_STATE: ${{ vars.GATE_INIT_STATE || 'false' }}
   GATE_EVIDENCE_POLICY: ${{ vars.GATE_EVIDENCE_POLICY }}
 jobs:
+  manage:
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/main' && vars.GATE_PRODUCTION_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && contains(fromJSON('["status","pause","resume","configure"]'), inputs.operation)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Apply audited operation
+        env:
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+          GATE_STATE_TOKEN: ${{ secrets.GATE_STATE_TOKEN }}
+          OPERATION: ${{ inputs.operation }}
+          SET_MINUTES: ${{ inputs.minutes }}
+          SET_MAX_PUBLISH: ${{ inputs.max_publish }}
+          SET_MIN_PUBLISH: ${{ inputs.min_publish }}
+          SET_SUCCESS_PCT: ${{ inputs.success_pct }}
+          SET_FRESH: 'false'
+        run: python gate_ops.py
   preview:
-    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.config_only
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation == 'preview'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -56,13 +99,14 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - name: Validate configuration only
         env:
-          DOMAIN: ${{ secrets.DOMAIN }}
-          EDGETUNNEL_PASSWORD: ${{ secrets.EDGETUNNEL_PASSWORD }}
+          DOMAIN: ${{ env.CHECK_BACKEND == 'legacy' && secrets.DOMAIN || '' }}
+          CHECK_WORKER: ${{ env.CHECK_BACKEND == 'edgetunnel' && secrets.EDGETUNNEL_DOMAIN || '' }}
+          EDGETUNNEL_PASSWORD: ${{ env.CHECK_BACKEND == 'edgetunnel' && secrets.EDGETUNNEL_PASSWORD || '' }}
           GATE_RUNTIME_EVIDENCE_JSON: ${{ secrets.GATE_RUNTIME_EVIDENCE_JSON }}
           GATE_NATIVE_CONTROL_JSON: ${{ secrets.GATE_NATIVE_CONTROL_JSON }}
         run: python vpngate.py --check-config
   check:
-    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/main' && vars.GATE_PRODUCTION_ENABLED == 'true' && (github.event_name == 'schedule' || !inputs.config_only)
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/main' && vars.GATE_PRODUCTION_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'check'))
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -82,8 +126,9 @@ jobs:
       - name: Verify authorities, perform bounded transaction
         id: tx
         env:
-          DOMAIN: ${{ secrets.DOMAIN }}
-          EDGETUNNEL_PASSWORD: ${{ secrets.EDGETUNNEL_PASSWORD }}
+          DOMAIN: ${{ env.CHECK_BACKEND == 'legacy' && secrets.DOMAIN || '' }}
+          CHECK_WORKER: ${{ env.CHECK_BACKEND == 'edgetunnel' && secrets.EDGETUNNEL_DOMAIN || '' }}
+          EDGETUNNEL_PASSWORD: ${{ env.CHECK_BACKEND == 'edgetunnel' && secrets.EDGETUNNEL_PASSWORD || '' }}
           GATE_RUNTIME_EVIDENCE_JSON: ${{ secrets.GATE_RUNTIME_EVIDENCE_JSON }}
           GATE_NATIVE_CONTROL_JSON: ${{ secrets.GATE_NATIVE_CONTROL_JSON }}
           GATE_GITHUB_TOKEN: ${{ github.token }}
