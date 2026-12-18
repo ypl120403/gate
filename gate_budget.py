@@ -192,7 +192,7 @@ class GitStore:
                 raise BudgetError("cloud authority requires cloud writer")
             result = fn(s)
             blob = self.git("hash-object", "-w", "--stdin", input=json.dumps(s, sort_keys=True)).stdout.strip()
-            tree = self.git("mktree", input=f"100644 blob {blob}\tbudget.json\n").stdout.strip()
+            tree = self.git("mktree", "-z", input=f"100644 blob {blob}\tbudget.json\0").stdout.strip()
             commit = self.git(
                 "commit-tree", tree, *(["-p", parent] if parent else []), input="Gate budget reservation update\n"
             ).stdout.strip()
