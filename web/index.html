@@ -151,7 +151,7 @@
     <div class="toolbar">
       <input id="search" type="search" placeholder="搜索主机 / 国家 / 运营商，例如 japan、ntt" />
       <button data-filter="all" class="active">全部</button>
-      <button data-filter="residential">住宅</button>
+      <button data-filter="residential">住宅（估计）</button>
       <button data-filter="datacenter">机房</button>
       <button data-filter="unknown">未识别</button>
       <button id="copy-all">复制全部检测成功链接</button>
@@ -307,13 +307,13 @@
             '<strong>' + esc(name) + '</strong>' +
             '<span class="pill">' + esc(g.code || '??') + '</span>' +
             '<span class="pill">共 ' + esc(nodes.length) + ' 个</span>' +
-            '<span class="pill res">住宅 ' + esc(g.residential || 0) + '</span>' +
+            '<span class="pill res">住宅（估计） ' + esc(g.residential || 0) + '</span>' +
             '<span class="pill dc">机房 ' + esc(g.datacenter || 0) + '</span>' +
             '<span class="pill">未识别 ' + esc(g.unknown || 0) + '</span>' +
             (g.published != null ? '<span class="pill">发布 ' + esc(g.published) + '</span>' : '') +
             '</div>';
           nodes.forEach(function (n) {
-            var kind = n.residential === 'residential' ? '住宅'
+            var kind = n.residential === 'residential' ? '住宅（估计）'
               : (n.residential === 'datacenter' ? '机房' : '未知');
             var latency = n.latency_ms != null ? esc(n.latency_ms) + ' ms' : '—';
             var org = n.exit && n.exit.org ? esc(n.exit.org) : '';
@@ -329,7 +329,7 @@
               (n.history_checks != null ? '<span class="muted">近期 ' + esc(n.history_successes) + '/' + esc(n.history_checks) + '</span>' : '') +
               (exitCountry ? '<span class="muted">出口 ' + exitCountry + '</span>' : '') +
               (org ? '<span class="muted grow">' + org + '</span>' : '<span class="grow"></span>') +
-              '<button class="copy" data-link="' + esc('sstp://vpn:vpn@' + n.host + ':' + n.port) + '">复制</button>' +
+              (d.strict_publication ? '' : '<button class="copy" data-link="' + esc('sstp://vpn:vpn@' + n.host + ':' + n.port) + '">复制</button>') +
               '</div>';
           });
           html += '</section>';
@@ -346,6 +346,15 @@
           });
         });
 
+        var copyAll = document.getElementById('copy-all');
+        if (d.strict_publication) {
+          copyAll.textContent = '复制已发布订阅地址';
+          copyAll.onclick = function () { copyText(new URL('nodes.txt', location.href).href); };
+          document.getElementById('foot').textContent =
+            '当前显示 ' + total + ' 条已发布线路。请通过 EdgeTunnel 导入订阅，保留已验证的入口绑定。';
+          return;
+        }
+        copyAll.textContent = '复制全部检测成功链接';
         var allLinks = [];
         groups.forEach(function (g) {
           (g.nodes || []).forEach(function (n) {

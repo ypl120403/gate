@@ -18,7 +18,33 @@ def test_separate_routes():
     assert len(run()["ordinary"]) == 1 and "$" not in run()["ordinary"][0]
     assert "$sstp://" in run()["specified"][0]
     assert not run(())["specified"] and not run()["residential"]
-    assert run(catalog={"8.8.8.8": NOW + 60})["residential"] == run()["specified"]
+    from gate_consistency import TARGETS
+
+    catalog = {"8.8.8.8": NOW + 60}
+    assert not run(catalog=catalog)["residential"] and not run()["ai"]
+    p["consistency"] = {
+        k: dict(
+            route=r["route"].copy(),
+            profile=PROFILE,
+            at=NOW - 1,
+            ip="8.8.8.8",
+            target=url,
+            ok=True,
+            tls_verified=True,
+            status=200,
+        )
+        for k, url in TARGETS.items()
+    }
+    assert run(catalog=catalog)["residential"] == run()["specified"] == run()["ai"]
+    assert not run(catalog={"8.8.8.8": NOW})["residential"]
+    p["consistency"]["claude"]["route"]["entry"] = "different.example.net:443"
+    failed = run(catalog=catalog)
+    assert failed["specified"] and not failed["ai"] and not failed["residential"]
+    p["consistency"]["claude"]["route"]["entry"] = ENTRY
+    p["consistency"]["cn"]["ip"] = "1.1.1.1"
+    failed = run(catalog=catalog)
+    assert failed["specified"] and not failed["ai"] and not failed["residential"]
+    p["consistency"]["cn"]["ip"] = "8.8.8.8"
     a["observation"]["sample_counts"][0] = 2
     assert not run()["specified"]
     a["observation"]["sample_counts"][0] = 1

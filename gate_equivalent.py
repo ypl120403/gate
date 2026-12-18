@@ -1,6 +1,7 @@
 """Private staging only. Never substitute an ordinary entry for a requested exit."""
 
 import ipaddress
+from gate_consistency import verdict
 import statistics
 import re
 from gate_route_quality import MIN_GAP, MAX_AGE, number
@@ -54,7 +55,7 @@ def stage(pairs, profile, target, now, qualified, residential_until, quarantine,
     """qualified comes from strict paired route admission. Residential attestations keyed by verified IP."""
     if type(limit) != int or not 1 <= limit <= 1000:
         raise ValueError("limit")
-    groups = {k: {} for k in ("ordinary", "specified", "residential")}
+    groups = {k: {} for k in ("ordinary", "specified", "ai", "residential")}
     blocked = set(quarantine)
     for result in pairs:
         r = result["arms"]["chain"]["report"]["route"]
@@ -76,7 +77,14 @@ def stage(pairs, profile, target, now, qualified, residential_until, quarantine,
         line = entry + "#" + stable_route_remark(entry, *key) + "$sstp://vpn:vpn@" + key[0] + ":" + str(key[1])
         row = (pair["chain"]["median_ms"], line)
         groups["specified"][key] = row
-        if number(residential_until.get(ip), now, now + 86400):
+        # Replacing a route must also remove any prior labels for the same endpoint.
+        for label in ("ai", "residential"):
+            groups[label].pop(key, None)
+        binding = {"entry": entry, "host": key[0], "port": key[1]}
+        if verdict(result.get("consistency"), binding, now, ip, profile=profile) != "consistent":
+            continue
+        groups["ai"][key] = row
+        if number(residential_until.get(ip), now, now + 86400) and residential_until[ip] > now:
             groups["residential"][key] = row
     return {
         name: [line for _, line in sorted(v for k, v in rows.items() if k not in blocked)[:limit]]

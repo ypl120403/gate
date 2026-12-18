@@ -78,7 +78,7 @@ def profile(token):
             raise ValueError('unsupported native configuration; no approximation')
         return dict(project_host=HOST,uuid_value=uid,fingerprint=v['Fingerprint'],alpn=v['ALPN'],deployment=deployment)
 
-def probe_one(core,outbound,nonce,index,url,*,interface=None):
+def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None):
     conf=copy.deepcopy(outbound)
     conf['streamSettings']['wsSettings']['headers'].update({'X-Gate-Run':nonce,'X-Gate-Sample':str(index)})
     clean={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','LC_ALL','TMPDIR','SYSTEMROOT')}
@@ -97,6 +97,9 @@ def probe_one(core,outbound,nonce,index,url,*,interface=None):
                     break
                 except OSError:time.sleep(.2)
             else:raise ValueError('client startup timeout')
+            if workload is not None:
+                from gate_lifetime import observe
+                return observe(port,workload,arm)
             send = measure._curl_sample
 
             def authorized_send(*args, **kwargs):

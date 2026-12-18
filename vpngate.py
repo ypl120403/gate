@@ -1491,6 +1491,13 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
     )
     best_by_host: dict[str, tuple[str, dict[str, Any]]] = {}
     now = time.time()
+    if cfg.require_route_evidence:
+        # A Worker organization guess is not a verified residential classification.
+        for _, group in ordered:
+            for row in group["nodes"]:
+                if row.get("residential") == "residential":
+                    row["residential"] = "unknown"
+
     def permitted(node):
         return not runtime_quarantined(node.get("host"), node.get("port"), cfg) and (
             not cfg.require_route_evidence or gate_route_quality.choose(cfg, node, now) is not None)
@@ -1690,6 +1697,38 @@ def output_evidence(cfg):
     return gate_output_binding.manifest(ObservationJournal(path,cfg.public_dir),scope_for(cfg))
 
 
+def strict_public_view(data, cfg, nodes_text):
+    """Keep only published, fully matched routes in public JSON and the dashboard."""
+    import gate_runtime_guard
+    now = time.time()
+    gate_route_quality.verify_subscription(nodes_text, cfg, now)
+    endpoints = gate_runtime_guard.endpoints(nodes_text)
+    selected = select_for_publish(data, cfg)
+    keys = [(n["host"].lower(), n["port"]) for _, n in selected]
+    if (len(set(keys)) != len(keys) or sorted(keys) != sorted(endpoints)
+            or data["stats"]["published"] != len(keys)):
+        raise ConfigError("strict subscription and dashboard membership differ")
+    countries = {}
+    visible = []
+    for code, node in selected:
+        if (node.get("published") is not True or "exit" not in node
+                or gate_route_quality.choose(cfg, node, now) is None):
+            raise ConfigError("missing verified Worker exit in published data")
+        if code not in countries:
+            countries[code] = dict(data["countries"][code], nodes=[])
+        countries[code]["nodes"].append(node)
+        visible.append(node)
+    for group in countries.values():
+        group["count"] = group["published"] = len(group["nodes"])
+        group["residential"] = 0
+        group["datacenter"] = sum(n.get("residential") == "datacenter" for n in group["nodes"])
+        group["unknown"] = group["count"] - group["datacenter"]
+    dc = sum(g["datacenter"] for g in countries.values())
+    stats = dict(data["stats"], countries=len(countries), residential_est=0, datacenter_est=dc,
+                 unknown_est=len(visible)-dc, country_mismatch=count_country_mismatch(visible))
+    return dict(data, countries=countries, stats=stats, strict_publication=True)
+
+
 def write_outputs(data: dict[str, Any], cfg: Config, nodes_text: str, *, expected_snapshot=None, expected_evidence=None) -> tuple[str, str, str]:
     if not nodes_text.strip():
         die("RESULT", "订阅为空，本次不发布（保留上一次产物）")
@@ -1698,6 +1737,8 @@ def write_outputs(data: dict[str, Any], cfg: Config, nodes_text: str, *, expecte
     html_path = os.path.join(cfg.public_dir, "index.html")
     nodes_path = os.path.join(cfg.public_dir, "nodes.txt")
 
+    if cfg.require_route_evidence:
+        data = strict_public_view(data, cfg, nodes_text)
     serialized_data = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if os.path.exists(cfg.template_html):
         with open(cfg.template_html, "r", encoding="utf-8") as handle:

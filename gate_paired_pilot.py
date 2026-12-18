@@ -26,7 +26,7 @@ from gate_budget_guard import configured_budget
 import vpngate
 
 SAMPLES = 3
-CHARGE = 12  # Two arms x three attempts x two conservative invocation charges.
+CHARGE = 18  # Six paired attempts plus three exit checks, two charges each.
 GAP = 61
 
 
@@ -126,6 +126,20 @@ def run(args, env=os.environ):
                 result["quality"]=inspect_pair(result,route["profile"],live.TARGET,time.time())
             except (ValueError,TypeError,KeyError):
                 ok=False
+        if ok:
+            from gate_consistency import TARGETS, verdict
+            binding = reports["chain"]["report"]["route"]
+            checks = {}
+            for i,(name,url) in enumerate(dict(TARGETS,cn="https://myip.ipip.net/").items(),1):
+                at=time.time()
+                x=live.probe_one(core,chain,uuid.uuid4().hex,i,url)
+                checks[name]=dict(at=at,target=url,profile=route["profile"],route=binding,
+                    tls_verified=x.get("ok") is True,ok=x.get("ok"),status=x.get("status"),ip=x.get("observed_ip"))
+                if x.get("ok") is not True or x.get("observed_ip")!=expected:
+                    break
+            result["consistency"]=checks
+            result["deployment_unchanged"]=live.profile(env["GATE_CF_TAIL_TOKEN"])==settings
+            ok=result["deployment_unchanged"] and verdict(checks,binding,time.time(),expected,profile=route["profile"])=="consistent"
         result["quality_verified"]=ok
         with os.fdopen(os.open(args.output,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w',encoding='utf8') as f:
             json.dump(result,f,indent=2,allow_nan=False)

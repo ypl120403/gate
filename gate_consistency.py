@@ -2,14 +2,38 @@
 
 import ipaddress
 import math
+import re
 
 
-def verdict(samples, route, now, expected=None):
+def verdict(samples, route, now, expected=None, *, profile=None):
+    """Legacy diagnostic comparisons never confer eligibility. Admission requires profile."""
+    if type(now) not in (float, int) or not 0 < now < 2**53:
+        return "unknown"
+    if profile is not None and (
+        not isinstance(profile, str)
+        or not re.fullmatch("[a-f0-9]{64}", profile)
+        or not isinstance(route, dict)
+        or set(route) != {"entry", "host", "port"}
+        or not isinstance(expected, str)
+    ):
+        return "unknown"
     if not route or not isinstance(samples, dict) or set(samples) != {"cn", "cloudflare", "claude"}:
         return "unknown"
     ips = set()
-    for row in samples.values():
+    for key, row in samples.items():
         try:
+            if not isinstance(row, dict) or not isinstance(row["ip"], str):
+                return "unknown"
+            if profile is not None and (
+                row["profile"] != profile
+                or row["target"] not in ((TARGETS[key], "https://myip.ipip.net/") if key == "cn" else (TARGETS[key],))
+                or row["ok"] is not True
+                or row["tls_verified"] is not True
+                or type(row["status"]) is not int
+                or row["status"] != 200
+                or type(row["route"]["port"]) is not int
+            ):
+                return "unknown"
             t = row["at"]
             if row["route"] != route or type(t) not in (int, float) or not math.isfinite(t) or not 0 <= now - t <= 120:
                 return "unknown"
@@ -17,7 +41,7 @@ def verdict(samples, route, now, expected=None):
             if not ip.is_global or ip.is_multicast:
                 return "unknown"
             ips.add(str(ip))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             return "unknown"
     return "consistent" if len(ips) == 1 and (expected is None or expected in ips) else "mismatch"
 
@@ -36,6 +60,7 @@ def parse_target(url, body):
         text = body.decode("utf8").strip()
         if url == "https://myip.ipip.net/":
             import re
+
             match = re.match(r"^当前 IP：([0-9.]+)\s", text)
             if not match:
                 return None
