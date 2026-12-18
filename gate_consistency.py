@@ -30,11 +30,17 @@ TARGETS = {
 
 
 def parse_target(url, body):
-    if url not in TARGETS.values():
+    if url not in TARGETS.values() and url != "https://myip.ipip.net/":
         return None
     try:
         text = body.decode("utf8").strip()
-        if url != TARGETS["cn"]:
+        if url == "https://myip.ipip.net/":
+            import re
+            match = re.match(r"^当前 IP：([0-9.]+)\s", text)
+            if not match:
+                return None
+            text = match[1]
+        elif url != TARGETS["cn"]:
             lines = text.splitlines()
             if [line for line in lines if line.startswith("h=")] != ["h=" + url.split("/")[2]]:
                 return None

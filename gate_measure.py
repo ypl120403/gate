@@ -125,7 +125,7 @@ def parse_metrics(raw, returncode, body, mode, via_proxy, url=None):
             "post_tls_ttfb_ms": round((t[3] - t[2]) * 1000, 3),
         }
         if mode == "ip":
-            if url in ("https://claude.ai/cdn-cgi/trace","https://www.cloudflare.com/cdn-cgi/trace","https://4.ipw.cn/"):
+            if url in ("https://claude.ai/cdn-cgi/trace","https://www.cloudflare.com/cdn-cgi/trace","https://4.ipw.cn/","https://myip.ipip.net/"):
                 from gate_consistency import parse_target
                 ip=parse_target(url,body)
             else:

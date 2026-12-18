@@ -21,3 +21,4 @@ def test_target_binding():
     assert parse_target(TARGETS["claude"], b + b) is None
     assert parse_target(TARGETS["cn"], b"127.0.0.1") is None
     assert parse_target(TARGETS["cn"], b"1.1.1.1") == "1.1.1.1"
+    assert parse_target("https://myip.ipip.net/", "当前 IP：8.8.8.8 地区".encode()) == "8.8.8.8"
