@@ -1,0 +1,84 @@
+"""Private staging only. Never substitute an ordinary entry for a requested exit."""
+
+import ipaddress
+import statistics
+import re
+from gate_route_quality import MIN_GAP, MAX_AGE, number
+from vpngate import normalize_endpoint, stable_route_remark
+
+
+def inspect_pair(result, profile, target, now):
+    if result["deployment_unchanged"] is not True or not re.fullmatch("[0-9a-f]{64}", profile):
+        raise ValueError("deployment changed")
+    arms = result["arms"]
+    observed = {}
+    for arm in ("native", "chain"):
+        report = arms[arm]["report"]
+        obs = arms[arm]["observation"]
+        samples = report["samples"]
+        entry = report["route"]["entry"]
+        if (
+            not entry
+            or normalize_endpoint(entry) != entry
+            or report["profile"] != profile
+            or report["target"] != target
+        ):
+            raise ValueError("scope mismatch")
+        if arm == "chain" and entry != observed["native"]["entry"]:
+            raise ValueError("unmatched entry")
+        if len(samples) != 3 or obs["all_planned_samples_observed"] is not True or obs["sample_counts"] != [1, 1, 1]:
+            raise ValueError("incomplete or amplified")
+        ips = set()
+        for i, s in enumerate(samples):
+            ip = ipaddress.ip_address(s["exit"])
+            if (
+                not ip.is_global
+                or ip.is_multicast
+                or s["ok"] is not True
+                or s["tls_verified"] is not True
+                or not number(s["ttfb_ms"], 0, 15000)
+                or not number(s["at"], now - MAX_AGE, now)
+                or (i and s["at"] - samples[i - 1]["at"] < MIN_GAP)
+            ):
+                raise ValueError("quality failure")
+            if arm == "chain" and abs(s["at"] - arms["native"]["report"]["samples"][i]["at"]) > 900:
+                raise ValueError("unpaired")
+            ips.add(str(ip))
+        if len(ips) != 1 or (arm == "chain" and ips != {report["expected_exit"]}):
+            raise ValueError("exit drift")
+        observed[arm] = dict(entry=entry, exit=ips.pop(), median_ms=statistics.median(s["ttfb_ms"] for s in samples))
+    return observed
+
+
+def stage(pairs, profile, target, now, qualified, residential_until, quarantine, limit=30):
+    """qualified comes from strict paired route admission. Residential attestations keyed by verified IP."""
+    if type(limit) != int or not 1 <= limit <= 1000:
+        raise ValueError("limit")
+    groups = {k: {} for k in ("ordinary", "specified", "residential")}
+    blocked = set(quarantine)
+    for result in pairs:
+        r = result["arms"]["chain"]["report"]["route"]
+        key = (r["host"], r["port"])
+        try:
+            pair = inspect_pair(result, profile, target, now)
+        except (ValueError, TypeError, KeyError):
+            blocked.add(key)
+            continue
+        entry = pair["native"]["entry"]
+        ordinary = entry + "#" + stable_route_remark(entry, "native", 0)
+        groups["ordinary"][entry] = (pair["native"]["median_ms"], ordinary)
+        ip = pair["chain"]["exit"]
+        if not any(
+            (q.entry, q.host, q.port, q.expected_exit) == (entry, *key, ip) and q.observed_at <= now <= q.valid_until
+            for q in qualified
+        ):
+            continue
+        line = entry + "#" + stable_route_remark(entry, *key) + "$sstp://vpn:vpn@" + key[0] + ":" + str(key[1])
+        row = (pair["chain"]["median_ms"], line)
+        groups["specified"][key] = row
+        if number(residential_until.get(ip), now, now + 86400):
+            groups["residential"][key] = row
+    return {
+        name: [line for _, line in sorted(v for k, v in rows.items() if k not in blocked)[:limit]]
+        for name, rows in groups.items()
+    }

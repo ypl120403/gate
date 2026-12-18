@@ -62,8 +62,7 @@ def collect(probe, expected_exit, *, now=time.time, sleep=time.sleep):
             r=probe(arm,i)
             ok=r.get('ok') is True and (arm!='chain' or r.get('observed_ip')==expected_exit)
             row={'at':stamp,'ok':ok,'tls_verified':r.get('ok') is True}
-            if arm=='chain':
-                row.update(exit=r.get('observed_ip'),ttfb_ms=r.get('timing_ms',{}).get('time_starttransfer'))
+            row.update(exit=r.get('observed_ip'),ttfb_ms=r.get('timing_ms',{}).get('time_starttransfer'))
             rows[arm].append(row)
             if not ok:
                 return rows,started,now()
@@ -121,6 +120,13 @@ def run(args, env=os.environ):
                              and reports[k]['observation']['all_planned_samples_observed'] for k in rows)
         result={'version':1,'deployment_unchanged':unchanged,'arms':reports,
                 'all_planned_samples_observed':ok,'strict_release_authorized':False}
+        if ok:
+            from gate_equivalent import inspect_pair
+            try:
+                result["quality"]=inspect_pair(result,route["profile"],live.TARGET,time.time())
+            except (ValueError,TypeError,KeyError):
+                ok=False
+        result["quality_verified"]=ok
         with os.fdopen(os.open(args.output,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w',encoding='utf8') as f:
             json.dump(result,f,indent=2,allow_nan=False)
         return 0 if ok else 2

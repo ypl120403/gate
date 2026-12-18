@@ -8,7 +8,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   pilot:
-    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/development/gate-2-control'
+    if: github.repository == 'ypl120403/gate' && github.ref == 'refs/heads/development/gate-equivalent'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:
@@ -54,6 +54,8 @@ jobs:
               d=json.loads(p.read_text())
               result={'phase':'paired_observation','strict_release_authorized':False,
                       'deployment_unchanged':d['deployment_unchanged'],
+                      'quality_verified':d.get('quality_verified',False),
+                      'median_ttfb_ms':{k:v['median_ms'] for k,v in d.get('quality',{}).items()},
                       'all_planned_samples_observed':d['all_planned_samples_observed'],
                       'arms':{k:{'successes':sum(r['ok'] for r in v['report']['samples']),
                                  'observed_invocations':v['observation']['telemetry']['requests'],
