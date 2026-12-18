@@ -91,7 +91,7 @@ def parse_ip(raw):
         return None
 
 
-def parse_metrics(raw, returncode, body, mode, via_proxy):
+def parse_metrics(raw, returncode, body, mode, via_proxy, url=None):
     if returncode != 0:
         return {"ok": False, "error": "curl_failure", "curl_code": returncode}
     try:
@@ -125,7 +125,11 @@ def parse_metrics(raw, returncode, body, mode, via_proxy):
             "post_tls_ttfb_ms": round((t[3] - t[2]) * 1000, 3),
         }
         if mode == "ip":
-            ip = parse_ip(body)
+            if url in ("https://claude.ai/cdn-cgi/trace","https://www.cloudflare.com/cdn-cgi/trace","https://4.ipw.cn/"):
+                from gate_consistency import parse_target
+                ip=parse_target(url,body)
+            else:
+                ip = parse_ip(body)
             if not ip:
                 return {"ok": False, "error": "invalid_ip_response"}
             result["observed_ip"] = ip
@@ -196,9 +200,11 @@ def _curl_sample(url, mode, proxy_port, ca_file):
             cmd += ["--cacert", str(ca_file)]
         try:
             proc = subprocess.run(cmd + ["--url", url], env=clean_env(), capture_output=True, timeout=MAX_SECONDS + 3)
+            if proc.returncode:
+                return {"ok":False,"error":"curl_failure","curl_code":proc.returncode}
             with body.open("rb") as f:
                 raw = f.read(cap + 1)
-            return parse_metrics(proc.stdout, proc.returncode, raw, mode, proxy_port is not None)
+            return parse_metrics(proc.stdout, proc.returncode, raw, mode, proxy_port is not None, url)
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": "process_timeout"}
         except OSError:

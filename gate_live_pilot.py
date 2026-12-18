@@ -78,11 +78,11 @@ def profile(token):
             raise ValueError('unsupported native configuration; no approximation')
         return dict(project_host=HOST,uuid_value=uid,fingerprint=v['Fingerprint'],alpn=v['ALPN'],deployment=deployment)
 
-def probe_one(core,outbound,nonce,index,url):
+def probe_one(core,outbound,nonce,index,url,*,interface=None):
     conf=copy.deepcopy(outbound)
     conf['streamSettings']['wsSettings']['headers'].update({'X-Gate-Run':nonce,'X-Gate-Sample':str(index)})
     clean={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','LC_ALL','TMPDIR','SYSTEMROOT')}
-    with single_dial(conf) as arm, tempfile.TemporaryDirectory(prefix='gate-live-pilot-') as tmp:
+    with single_dial(conf, interface) as arm, tempfile.TemporaryDirectory(prefix='gate-live-pilot-') as tmp:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
         path=Path(tmp)/'config.json'

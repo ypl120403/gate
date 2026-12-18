@@ -30,7 +30,7 @@ def _resolve(host, port):
     return rows[0][0], rows[0][4]
 
 
-def _relay(listener, endpoint, armed, stop):
+def _relay(listener, endpoint, armed, stop, interface=None):
     try:
         listener.settimeout(0.1)
         while not stop.is_set():
@@ -48,6 +48,11 @@ def _relay(listener, endpoint, armed, stop):
             family, addr = endpoint
             with socket.socket(family, socket.SOCK_STREAM) as upstream:
                 upstream.settimeout(4)
+                if interface is not None:
+                    # Windows IP_UNICAST_IF takes a network-order IPv4 index.
+                    index, local = interface
+                    upstream.setsockopt(socket.IPPROTO_IP, 31, index.to_bytes(4, "big"))
+                    upstream.bind((local, 0))
                 upstream.connect(addr)
                 peer.settimeout(4)
                 while not stop.is_set():
@@ -62,7 +67,7 @@ def _relay(listener, endpoint, armed, stop):
 
 
 @contextmanager
-def single_dial(conf):
+def single_dial(conf, interface=None):
     (server,) = conf["settings"]["vnext"]
     stream = conf["streamSettings"]
     if (
@@ -75,12 +80,18 @@ def single_dial(conf):
     ):
         raise ValueError("invalid pilot TLS binding")
     endpoint = _resolve(server["address"], server["port"])
+    if interface is not None:
+        import sys
+
+        if sys.platform != "win32" or endpoint[0] != socket.AF_INET or type(interface[0]) != int or interface[0] <= 0:
+            raise ValueError("invalid Windows IPv4 interface")
+        ipaddress.IPv4Address(interface[1])
     armed, stop = threading.Event(), threading.Event()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         server["address"], server["port"] = listener.getsockname()
-        worker = threading.Thread(target=_relay, args=(listener, endpoint, armed, stop), daemon=True)
+        worker = threading.Thread(target=_relay, args=(listener, endpoint, armed, stop, interface), daemon=True)
         worker.start()
         try:
             yield armed.set
