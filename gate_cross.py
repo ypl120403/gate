@@ -11,6 +11,12 @@ def matrix(pairs):
     a, b = (p[2] for p in pairs)
     if a["profile"] != b["profile"] or (a["host"], a["port"]) == (b["host"], b["port"]):
         raise ValueError("unmatched profile or duplicate chain")
+    for ctrl, chain, route in pairs:
+        if not route.get("host") or not route.get("port"):
+            raise ValueError("missing chain destination")
+        if (ctrl["streamSettings"]["wsSettings"]["path"] != "/"
+                or not chain["streamSettings"]["wsSettings"]["path"].startswith("/video/")):
+            raise ValueError("mixed control and chain")
     grids = []
     for control, _, route in pairs:
         edge = control["settings"]["vnext"][0]
