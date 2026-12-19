@@ -1,0 +1,41 @@
+"""Compare two different chain endpoints across the same pair of entries."""
+
+import copy
+from gate_single_dial import _resolve
+import socket
+
+
+def matrix(pairs):
+    if len(pairs) != 2:
+        raise ValueError("exactly two vetted routes required")
+    a, b = (p[2] for p in pairs)
+    if a["profile"] != b["profile"] or (a["host"], a["port"]) == (b["host"], b["port"]):
+        raise ValueError("unmatched profile or duplicate chain")
+    grids = []
+    for control, _, route in pairs:
+        edge = control["settings"]["vnext"][0]
+        family, addr = _resolve(edge["address"], edge["port"])
+        if family != socket.AF_INET or edge["port"] != 443:
+            raise ValueError("IPv4 TLS entry required")
+        batch = {}
+        for label, source in zip(("native", "A", "B"), (control, pairs[0][1], pairs[1][1]), strict=True):
+            out = copy.deepcopy(source)
+            server = out["settings"]["vnext"][0]
+            if server["port"] != edge["port"] or server["users"] != edge["users"]:
+                raise ValueError("route mismatch")
+            server["address"] = addr[0]
+            batch[label] = out
+        grids.append(batch)
+    if grids[0]["native"] == grids[1]["native"]:
+        raise ValueError("duplicate physical entry")
+    return grids
+
+
+def plan():
+    # Two independent connects per route on entry 1, plus a cross-check on entry 2.
+    for index, (entry, mode) in enumerate(
+        ((0, "reconnect"), (0, "reconnect"), (0, "ping"), (0, "speed"), (1, "reconnect"), (1, "ping"))
+    ):
+        arms = ("A", "native", "B") if index % 2 == 0 else ("B", "native", "A")
+        for arm in arms:
+            yield entry, mode, arm

@@ -6,6 +6,17 @@ import time
 from gate_consistency import parse_target, TARGETS
 
 
+class MeasuredConnection(http.client.HTTPSConnection):
+    phase = "local_proxy"
+
+    def _tunnel(self):
+        self.phase = "local_connect"
+        super()._tunnel()
+        # The local HTTP proxy accepted CONNECT. This does not prove a
+        # remote 101, PPP establishment, or target TCP handshake.
+        self.phase = "target_tls"
+
+
 def observe(port, mode, arm):
     from gate_budget import consume_pilot
 
@@ -14,7 +25,7 @@ def observe(port, mode, arm):
     consume_pilot()
     arm()
     host = {"ping": "www.google.com", "speed": "cachefly.cachefly.net"}.get(mode, "www.cloudflare.com")
-    c = http.client.HTTPSConnection("127.0.0.1", port, context=ssl.create_default_context(), timeout=12)
+    c = MeasuredConnection("127.0.0.1", port, context=ssl.create_default_context(), timeout=12)
     c.set_tunnel(host, 443)
     c.auto_open = False
     try:
@@ -31,6 +42,7 @@ def exchange(c, mode, clock=time.monotonic, sleep=time.sleep):
     report = {"ok": False, "rows": rows, "attempts": 0}
     try:
         c.connect()
+        report["tls_ms"] = round((clock() - began) * 1000, 1)
         original = c.sock
         for gap in waits:
             if gap:
@@ -44,8 +56,11 @@ def exchange(c, mode, clock=time.monotonic, sleep=time.sleep):
             headers = {"Accept-Encoding": "identity"}
             if mode == "speed":
                 headers["Range"] = "bytes=0-8191"
+            c.phase = "send_http"
             c.request("GET", path, headers=headers)
+            c.phase = "response_headers"
             resp = c.getresponse()
+            c.phase = "response_body"
             elapsed = clock() - start
             row = {"status": resp.status, "ttfb_ms": round(elapsed * 1000, 1)}
             rows.append(row)
@@ -78,5 +93,6 @@ def exchange(c, mode, clock=time.monotonic, sleep=time.sleep):
             report["ok"] = True
     except (OSError, http.client.HTTPException) as exc:
         report["error"] = type(exc).__name__
+        report["failed_phase"] = getattr(c, "phase", "unknown")
     report.update(distinct_ips=len(ips), duration_s=round(clock() - began, 3))
     return report
