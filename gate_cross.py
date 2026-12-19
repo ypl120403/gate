@@ -39,3 +39,10 @@ def plan():
         arms = ("A", "native", "B") if index % 2 == 0 else ("B", "native", "A")
         for arm in arms:
             yield entry, mode, arm
+
+
+def batch(name):
+    """Keep both reconnect attempts together. Never drop the native control."""
+    if name not in ("reconnect", "remaining"):
+        raise ValueError("unknown batch")
+    return [step for step in plan() if (step[:2] == (0, "reconnect")) == (name == "reconnect")]

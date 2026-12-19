@@ -19,3 +19,12 @@ def test_cross(monkeypatch):
     assert len(list(cross.plan())) == 18
     with pytest.raises(ValueError):
         cross.matrix([a, pair("second", "a")])
+
+
+def test_complete_batches():
+    first, second = cross.batch("reconnect"), cross.batch("remaining")
+    assert first + second == list(cross.plan())
+    assert len(first) == 6 and len(second) == 12
+    for block in (first, second):
+        for i in range(0,len(block),3):
+            assert {r[2] for r in block[i:i+3]} == {"native","A","B"}

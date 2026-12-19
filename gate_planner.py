@@ -64,7 +64,20 @@ def plan(nodes, history, limit, epoch, now, scope):
     remaining = [n for n in rotated if (n.host, n.port) not in used]
     # Never-tested/changed endpoints first; then oldest evidence. Recently failed
     # endpoints remain eligible, so changed conditions can eventually be discovered.
-    remaining.sort(key=lambda n: (record(n).get('last_seen', -1), positions[n.host, n.port]))
+    def priority(n):
+        r = record(n)
+        streak = 0
+        for ok in reversed(r.get('outcomes', [])):
+            if ok:
+                break
+            streak += 1
+        # Two conclusive failures: prefer alternatives for 2h, then 4h, up to 8h.
+        # A changed source IP has no inherited penalty. Never shrink the pool.
+        wait = 3600 * (2 ** min(streak - 1, 3)) if streak >= 2 else 0
+        seen = r.get('last_seen', -1)
+        return (0 <= now - seen < wait, seen, positions[n.host, n.port])
+
+    remaining.sort(key=priority)
     explore = remaining[:limit-len(exploit)]
     # Interleave exploration early, so a deadline/first batch does not exclusively test incumbents.
     result = []
