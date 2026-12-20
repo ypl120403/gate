@@ -56,8 +56,9 @@ class ScopedEvents:
             response=e.get('response')
             status=response.get('status') if isinstance(response,dict) else None
             # Do not assert 101 if the provider omitted the response status.
-            success=outcome=='ok' and not frame['exceptions'] and status in (101,None)
-            self.rows.append({'sample':marker,'at':stamp,'outcome':outcome,'success':success})
+            upgraded=type(status) is int and status == 101
+            success=outcome=='ok' and not frame['exceptions'] and upgraded
+            self.rows.append({'sample':marker,'at':stamp,'outcome':outcome,'success':success,'upgraded':upgraded,'missing_status':status is None})
         except (KeyError,TypeError,ValueError,OverflowError):
             self.unsafe=True
 
@@ -69,6 +70,28 @@ class ScopedEvents:
                    and s['at']-5<=r['at']<=s['at']+20 for r in rows)==1
                 for i,s in enumerate(samples))
             and start<=report['started_at']<=report['finished_at']<=end)
+        phases=[]
+        for i,sample in enumerate(samples[:3], 1):
+            hits=[r for r in rows if r['sample']==str(i)]
+            if not hits:
+                phase='no_scoped_event'
+            elif len(hits)>1:
+                phase='multiple_invocations'
+            elif not (healthy is True and not self.unsafe and sample['at']-5<=hits[0]['at']<=sample['at']+20):
+                phase='uncertain_scope'
+            elif hits[0]['missing_status']:
+                phase='unknown_upgrade'
+            elif not hits[0]['upgraded']:
+                phase='no_upgrade'
+            elif not hits[0]['success']:
+                phase='upgrade_with_runtime_error'
+            elif sample.get('tls_verified') is not True:
+                phase='upgrade_without_verified_https'
+            elif sample.get('ok') is not True:
+                phase='https_validation_failed'
+            else:
+                phase='verified_https'
+            phases.append(phase)
         t={'start':start,'end':end,'complete':False,'requests':len(rows),
            'cpu_errors':sum(r['outcome']=='exceededCpu' for r in rows),
            'disconnect_errors':sum(r['outcome'] in ('canceled','clientDisconnected','streamDisconnected','responseStreamDisconnected') for r in rows)}
@@ -77,6 +100,8 @@ class ScopedEvents:
         return {'scope':{'profile':report['profile'],'route':report['route'],
                  'report_sha256':hashlib.sha256(json.dumps(report,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()},
                 'telemetry':t,'all_planned_samples_observed':covered,
+                'sample_phases':phases,
+                'observed_upgrades':sum(r['upgraded'] for r in rows),
                 'resource_exceeded':sum(r['outcome']=='exceededResources' for r in rows),
                 'internal_errors':sum(r['outcome']=='internalError' for r in rows),
                 'sample_counts':[sum(r['sample']==str(i) for r in rows) for i in range(1,4)],

@@ -40,3 +40,29 @@ def test_incomplete_or_bad_trace_cannot_pass(fault):
     if fault=='unknown':s.ingest({'warning':'sampling'})
     a=assess(r,s,healthy=fault!='stream')
     assert not a['all_planned_samples_observed'] and not a['telemetry']['complete']
+
+
+def test_upgrade_and_delivery_are_independent():
+    report,scope=make()
+    for i,sample in enumerate(report["samples"],1):
+        e=event(i,sample["at"])
+        if i==1:
+            del e["event"]["response"]
+        if i==2:
+            sample.update(ok=False,tls_verified=False)
+        if i==3:
+            sample.update(ok=False,tls_verified=True)
+        scope.ingest(e)
+    result=assess(report,scope)
+    assert not result["all_planned_samples_observed"]
+    assert result["observed_upgrades"]==2
+    assert result["sample_phases"]==["unknown_upgrade","upgrade_without_verified_https","https_validation_failed"]
+
+
+def test_duplicate_events_do_not_mask_missing_sample():
+    report,scope=make()
+    for i in [1,1,3]:
+        scope.ingest(event(i,report["samples"][i-1]["at"]))
+    result=assess(report,scope)
+    assert result["sample_phases"][:2]==["multiple_invocations","no_scoped_event"]
+    assert not result["all_planned_samples_observed"]
