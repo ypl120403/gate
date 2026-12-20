@@ -49,7 +49,14 @@ def _core_connect(sock, local, addr):
         raise OSError("core dial rejected")
 
 
-def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dial=None):
+def _reject(listener, stats):
+    # Never pass a second socket to the upstream dialer.
+    extra, _ = listener.accept()
+    extra.close()
+    stats["blocked_local_redials"] += 1
+
+
+def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dial=None, audit=False):
     try:
         listener.settimeout(0.1)
         while not stop.is_set():
@@ -61,9 +68,12 @@ def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dia
         else:
             return
         with peer:
-            listener.close()
+            if not audit:
+                listener.close()
             if not armed.is_set() or stop.is_set():
                 return
+            if audit:
+                stats["upstream_attempts"] = 1
             family, addr = endpoint
             with socket.socket(family, socket.SOCK_STREAM) as upstream:
                 upstream.settimeout(4)
@@ -81,8 +91,12 @@ def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dia
                     if stats is not None:
                         stats["entry_tcp"] = True
                 peer.settimeout(4)
+                sources = [peer, upstream] + ([listener] if audit else [])
                 while not stop.is_set():
-                    for src in select.select([peer, upstream], [], [], 0.1)[0]:
+                    for src in select.select(sources, [], [], 0.1)[0]:
+                        if src is listener:
+                            _reject(listener, stats)
+                            continue
                         data = src.recv(65536)
                         if stats is not None and data:
                             key = "received" if src is upstream else "sent"
@@ -93,15 +107,30 @@ def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dia
                                     stats["tls_alert"] = True
                             stats[key] = stats.get(key, 0) + len(data)
                         if not data:
+                            if audit:
+                                stats["first_eof"] = "remote_side" if src is upstream else "client_side"
                             return
                         (peer if src is upstream else upstream).sendall(data)
-    except OSError:
-        # Close on first failure. Never dial an alternate address.
-        return
+    except OSError as exc:
+        if audit:
+            stats["relay_error"] = type(exc).__name__
+    finally:
+        if audit:
+            while not stop.is_set():
+                try:
+                    _reject(listener, stats)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
 
 
 @contextmanager
-def single_dial(conf, interface=None, *, stats=None, core_dial=None):
+def single_dial(conf, interface=None, *, stats=None, core_dial=None, audit=False):
+    if audit:
+        if stats is None:
+            raise ValueError("redial audit requires local counters")
+        stats.update(upstream_attempts=0, blocked_local_redials=0)
     (server,) = conf["settings"]["vnext"]
     stream = conf["streamSettings"]
     if (
@@ -127,7 +156,7 @@ def single_dial(conf, interface=None, *, stats=None, core_dial=None):
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         server["address"], server["port"] = listener.getsockname()
-        worker = threading.Thread(target=_relay, args=(listener, endpoint, armed, stop, interface, stats, core_dial), daemon=True)
+        worker = threading.Thread(target=_relay, args=(listener, endpoint, armed, stop, interface, stats, core_dial, audit), daemon=True)
         worker.start()
         try:
             yield armed.set

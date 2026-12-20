@@ -63,3 +63,32 @@ def test_loopback_single_connection(monkeypatch, armed):
         server.settimeout(0.1)
         with pytest.raises(socket.timeout):
             server.accept()
+
+
+def test_redial_is_counted_and_never_forwarded(monkeypatch):
+    conf = config()
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(1)
+        monkeypatch.setattr(dial, "_resolve", lambda *a: (socket.AF_INET, server.getsockname()))
+        counters = {}
+        with dial.single_dial(conf, stats=counters, audit=True) as arm:
+            row = conf["settings"]["vnext"][0]
+            dest = row["address"],row["port"]
+            arm()
+            with socket.create_connection(dest, timeout=1) as client:
+                with server.accept()[0] as peer:
+                    with socket.create_connection(dest, timeout=1) as extra:
+                        assert extra.recv(1)==b""
+                    peer.sendall(b"1")
+                    assert client.recv(1)==b"1"
+                assert client.recv(1)==b""
+            with socket.create_connection(dest, timeout=1) as extra:
+                assert extra.recv(1)==b""
+        assert counters["upstream_attempts"] == 1
+        assert counters["blocked_local_redials"] == 2
+        assert counters["first_eof"] == "remote_side"
+        server.settimeout(.1)
+        with pytest.raises(socket.timeout):
+            server.accept()

@@ -126,7 +126,7 @@ def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None,engin
         with socket.socket() as tmp_sock:
             tmp_sock.bind(("127.0.0.1", 0))
             local = (tmp_sock.getsockname()[1], uuid.uuid4().hex)
-    dial = single_dial(conf, interface, stats=stats, core_dial=local)
+    dial = single_dial(conf, interface, stats=stats, core_dial=local, audit=workload is not None)
     with dial as arm, tempfile.TemporaryDirectory(prefix='gate-live-pilot-') as tmp:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -148,6 +148,9 @@ def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None,engin
             if workload is not None:
                 from gate_lifetime import observe
                 result = observe(port,workload,arm)
+                # Allow the isolated core to finish or attempt an immediate
+                # redial. Additional accepts are closed locally, never sent.
+                time.sleep(0.5)
                 result["transport"] = dict(stats)
                 if not result["ok"]:
                     from gate_entry_probe import failure_scope
