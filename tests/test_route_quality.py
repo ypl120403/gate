@@ -129,3 +129,25 @@ def test_strict_mode_caps_published_rows_even_if_legacy_cap_unlimited(monkeypatc
     rs=(q.Route(ENTRY,HOST,995,NOW-120,100,NOW+100),q.Route(ENTRY,'vpn2.opengw.net',443,NOW-120,50,NOW+100))
     cfg=make_config(require_route_evidence=True,qualified_routes=rs,route_publish_limit=1,max_publish_total=0)
     assert len(v.select_for_publish(d,cfg))==1
+
+
+def test_same_verified_ip_is_published_once(monkeypatch):
+    monkeypatch.setattr(v.time, 'time', lambda: NOW)
+    d=data()
+    other='vpn2.opengw.net'
+    d['countries']['JP']['nodes'][1]['host']=other
+    for node in d['countries']['JP']['nodes']:
+        if node['host']==HOST:
+            node['port']=995
+        elif node['host']==other:
+            node['port']=443
+    first=q.Route(ENTRY,HOST,995,NOW-120,100,NOW+100,'8.8.8.8')
+    second=q.Route(ENTRY,other,443,NOW-120,50,NOW+100,'8.8.8.8')
+    cfg=make_config(require_route_evidence=True,qualified_routes=(first,second))
+    text=v.build_nodes_text(d,[ENTRY],cfg)
+    assert len(text.splitlines())==1 and other in text
+    assert q.verify_subscription(text,cfg,NOW)==1
+    with pytest.raises(ValueError,match='duplicate'):
+        q.verify_subscription(text+text,cfg,NOW)
+    different=replace(cfg,qualified_routes=(first,replace(second,expected_exit='1.1.1.1')))
+    assert len(v.build_nodes_text(d,[ENTRY],different).splitlines())==2

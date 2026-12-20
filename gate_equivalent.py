@@ -85,13 +85,13 @@ def stage(pairs, profile, target, now, qualified, residential_until, quarantine,
         result, pair, ip = entries[entry]
         line = entry + "#" + stable_route_remark(entry, *key) + "$sstp://vpn:vpn@" + key[0] + ":" + str(key[1])
         row = (pair["chain"]["median_ms"], line)
-        groups["specified"][key] = row
+        groups["specified"][ip] = min(row, groups["specified"].get(ip, row))
         binding = {"entry": entry, "host": key[0], "port": key[1]}
         if verdict(result.get("consistency"), binding, now, ip, profile=profile) != "consistent":
             continue
-        groups["ai"][key] = row
+        groups["ai"][ip] = min(row, groups["ai"].get(ip, row))
         if number(residential_until.get(ip), now, now + 86400) and residential_until[ip] > now:
-            groups["residential"][key] = row
+            groups["residential"][ip] = min(row, groups["residential"].get(ip, row))
     return {
         name: [line for _, line in sorted(v for k, v in rows.items() if k not in blocked)[:limit]]
         for name, rows in groups.items()

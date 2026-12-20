@@ -177,10 +177,15 @@ def verify_subscription(text, cfg, now):
     import gate_runtime_guard
     parsed=gate_runtime_guard.endpoints(text)
     lines=[l for l in text.splitlines() if l.strip()]
+    seen_exits = set()
     for line, (host,port) in zip(lines,parsed,strict=True):
         r=choose(cfg,{'host':host,'port':port},now)
         if not r or line.split('#',1)[0] != r.entry:
             raise ValueError('unqualified or expired complete route in publication')
+        if r.expected_exit:
+            if r.expected_exit in seen_exits:
+                raise ValueError('duplicate measured egress in subscription')
+            seen_exits.add(r.expected_exit)
         if cfg.stable_route_identity:
             import vpngate
             if line.split('#', 1)[1].split('$', 1)[0] != vpngate.stable_route_remark(r.entry, host, port):

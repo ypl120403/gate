@@ -1509,6 +1509,21 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
             previous = best_by_host.get(host_key)
             if previous is None or (publish_sort_key(node), code) < (publish_sort_key(previous[1]), previous[0]):
                 best_by_host[host_key] = (code, node)
+    # The same measured egress may be advertised by several SSTP hostnames.
+    # Prefer stable routes before comparing client latency, never merge unknowns.
+    if cfg.require_route_evidence:
+        best_by_exit = {}
+        for host_key, (code, node) in best_by_host.items():
+            route = gate_route_quality.choose(cfg, node, now)
+            if route.expected_exit:
+                rank = (-stability_score(node), route.latency_ms, host_key)
+                key = route.expected_exit
+                if key not in best_by_exit or rank < best_by_exit[key]:
+                    best_by_exit[key] = rank
+        for host_key, (_, node) in list(best_by_host.items()):
+            route = gate_route_quality.choose(cfg, node, now)
+            if route.expected_exit and best_by_exit[route.expected_exit][-1] != host_key:
+                del best_by_host[host_key]
     for code, group in ordered:
         counters: Counter[str] = Counter()
         for node in sorted(group["nodes"], key=publish_sort_key):
@@ -1518,7 +1533,7 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
             if kind not in limits:
                 kind = "unknown"
             host_key = str(node.get("host") or "").lower()
-            if host_key in seen_hosts:
+            if host_key in seen_hosts or host_key not in best_by_host:
                 continue
             winning_code, winning_node = best_by_host[host_key]
             if winning_code != code or winning_node is not node:
