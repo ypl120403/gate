@@ -1,5 +1,6 @@
 """One upstream TCP connection per pre-reserved VLESS/WS pilot sample."""
 
+import base64
 import ipaddress
 import select
 import socket
@@ -30,7 +31,25 @@ def _resolve(host, port):
     return rows[0][0], rows[0][4]
 
 
-def _relay(listener, endpoint, armed, stop, interface=None, stats=None):
+def _core_connect(sock, local, addr):
+    """One authenticated CONNECT to the same isolated core, never the system proxy."""
+    port, password = local
+    target = f"{ipaddress.IPv4Address(addr[0])}:{addr[1]}"
+    token = base64.b64encode(("gate:" + password).encode()).decode()
+    sock.connect(("127.0.0.1", port))
+    sock.sendall((f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+                  f"Proxy-Authorization: Basic {token}\r\n\r\n").encode())
+    response = bytearray()
+    while not response.endswith(b"\r\n\r\n"):
+        part = sock.recv(1)
+        if not part or len(response) >= 4096:
+            raise OSError("core dial unavailable")
+        response.extend(part)
+    if response.split(b" ", 2)[:2] != [b"HTTP/1.1", b"200"]:
+        raise OSError("core dial rejected")
+
+
+def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dial=None):
     try:
         listener.settimeout(0.1)
         while not stop.is_set():
@@ -48,20 +67,30 @@ def _relay(listener, endpoint, armed, stop, interface=None, stats=None):
             family, addr = endpoint
             with socket.socket(family, socket.SOCK_STREAM) as upstream:
                 upstream.settimeout(4)
-                if interface is not None:
+                if core_dial is not None:
+                    _core_connect(upstream, core_dial, addr)
+                    if stats is not None:
+                        stats["core_connect"] = True
+                elif interface is not None:
                     # Windows IP_UNICAST_IF takes a network-order IPv4 index.
                     index, local = interface
                     upstream.setsockopt(socket.IPPROTO_IP, 31, index.to_bytes(4, "big"))
                     upstream.bind((local, 0))
-                upstream.connect(addr)
-                if stats is not None:
-                    stats["entry_tcp"] = True
+                if core_dial is None:
+                    upstream.connect(addr)
+                    if stats is not None:
+                        stats["entry_tcp"] = True
                 peer.settimeout(4)
                 while not stop.is_set():
                     for src in select.select([peer, upstream], [], [], 0.1)[0]:
                         data = src.recv(65536)
                         if stats is not None and data:
                             key = "received" if src is upstream else "sent"
+                            if key == "received" and not stats.get(key) and len(data) >= 6 and data[1] == 3:
+                                if data[0] == 22 and data[5] == 2:
+                                    stats["server_hello"] = True
+                                elif data[0] == 21:
+                                    stats["tls_alert"] = True
                             stats[key] = stats.get(key, 0) + len(data)
                         if not data:
                             return
@@ -72,7 +101,7 @@ def _relay(listener, endpoint, armed, stop, interface=None, stats=None):
 
 
 @contextmanager
-def single_dial(conf, interface=None, *, stats=None):
+def single_dial(conf, interface=None, *, stats=None, core_dial=None):
     (server,) = conf["settings"]["vnext"]
     stream = conf["streamSettings"]
     if (
@@ -85,6 +114,8 @@ def single_dial(conf, interface=None, *, stats=None):
     ):
         raise ValueError("invalid pilot TLS binding")
     endpoint = _resolve(server["address"], server["port"])
+    if core_dial is not None and (interface is not None or endpoint[0] != socket.AF_INET):
+        raise ValueError("ambiguous dial mode")
     if interface is not None:
         import sys
 
@@ -96,7 +127,7 @@ def single_dial(conf, interface=None, *, stats=None):
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         server["address"], server["port"] = listener.getsockname()
-        worker = threading.Thread(target=_relay, args=(listener, endpoint, armed, stop, interface, stats), daemon=True)
+        worker = threading.Thread(target=_relay, args=(listener, endpoint, armed, stop, interface, stats, core_dial), daemon=True)
         worker.start()
         try:
             yield armed.set

@@ -41,6 +41,10 @@ def failure_scope(report):
         return "unknown"
     if stats.get("entry_tcp") and stats.get("sent", 0) and not stats.get("received", 0):
         return "entry_no_reply"
+    if stats.get("tls_alert"):
+        return "entry_tls_alert"
+    if stats.get("core_connect") and stats.get("sent") and not stats.get("received"):
+        return "core_no_reply"
     if report.get("attempts", 0):
         return "after_target_tls"
     return "unresolved_before_target_http"

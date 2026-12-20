@@ -99,3 +99,36 @@ def test_backup_does_not_inherit_failed_entry_labels():
     assert len(result["specified"]) == 1 and result["specified"][0].startswith(spare.entry+"#")
     assert result["ai"] == result["residential"] == []
     assert not stage(pairs, PROFILE, d["routes"][0]["target"], NOW, [route, spare], {}, {(HOST,995)})["specified"]
+
+
+def test_egress_scope():
+    import gate_live_pilot as pilot
+    cfg = dict(inbounds=[], outbounds=[])
+    pilot.add_core_dial(cfg, (12545, "test-only"), "1.1.1.1", 443)
+    inbound, = cfg["inbounds"]
+    assert inbound["listen"] == "127.0.0.1" and inbound["users"][0]["password"]
+    allow, reject = cfg["route"]["rules"]
+    assert allow["ip_cidr"] == ["1.1.1.1/32"] and allow["port"] == 443
+    assert reject == dict(inbound="egress", action="reject")
+    assert probe.failure_scope(dict(transport=dict(core_connect=True, sent=100))) == "core_no_reply"
+    assert probe.failure_scope(dict(transport=dict(tls_alert=True, received=8))) == "entry_tls_alert"
+
+
+def test_core_auth_no_fallback():
+    from gate_single_dial import _core_connect
+    class Fake:
+        def connect(self, addr):
+            assert addr == ("127.0.0.1", 12345)
+        def sendall(self, data):
+            assert data.startswith(b"CONNECT 1.1.1.1:443 HTTP/1.1")
+            assert b"Proxy-Authorization: Basic " in data
+        def recv(self, n):
+            return next(self.reply)
+    sock = Fake()
+    for status in ("407", "200"):
+        sock.reply = iter(bytes([x]) for x in f"HTTP/1.1 {status} status\r\n\r\n".encode())
+        if status == "407":
+            with pytest.raises(OSError):
+                _core_connect(sock, (12345, "test"), ("1.1.1.1",443))
+        else:
+            _core_connect(sock, (12345, "test"), ("1.1.1.1",443))

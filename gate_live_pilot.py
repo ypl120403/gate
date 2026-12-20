@@ -97,20 +97,45 @@ def singbox_config(conf, port):
             "outbounds":[outbound]}
 
 
-def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None,engine="xray"):
+def add_core_dial(config, local, ip, dest):
+    config["inbounds"].append(dict(type="http", tag="egress", listen="127.0.0.1",
+        listen_port=local[0], users=[dict(username="gate", password=local[1])]))
+    config["outbounds"].append(dict(type="direct", tag="physical"))
+    config["route"] = dict(auto_detect_interface=True, rules=[
+        dict(inbound="egress", ip_cidr=[ip+"/32"], port=dest, outbound="physical"),
+        dict(inbound="egress", action="reject")])
+
+
+def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None,engine="xray",core_egress=False):
     conf=copy.deepcopy(outbound)
     conf['streamSettings']['wsSettings']['headers'].update({'X-Gate-Run':nonce,'X-Gate-Sample':str(index)})
     clean={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','LC_ALL','TMPDIR','SYSTEMROOT')}
     if engine not in ("xray", "sing-box") or (engine == "sing-box" and workload is None):
         raise ValueError("unsupported client mode")
     stats = {}
-    dial = single_dial(conf, interface, stats=stats)
+    local = None
+    if core_egress:
+        if engine != "sing-box" or interface is not None:
+            raise ValueError("core egress requires standalone sing-box")
+        import ipaddress
+        edge = conf["settings"]["vnext"][0]
+        ip = str(ipaddress.IPv4Address(edge["address"]))
+        dest = edge["port"]
+        if dest not in (443, 8443):
+            raise ValueError("unsupported entry")
+        with socket.socket() as tmp_sock:
+            tmp_sock.bind(("127.0.0.1", 0))
+            local = (tmp_sock.getsockname()[1], uuid.uuid4().hex)
+    dial = single_dial(conf, interface, stats=stats, core_dial=local)
     with dial as arm, tempfile.TemporaryDirectory(prefix='gate-live-pilot-') as tmp:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
         path=Path(tmp)/'config.json'
         with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w',encoding='utf8') as f:
-            json.dump(singbox_config(conf,port) if engine=="sing-box" else canary.local_config(conf,port),f)
+            config = singbox_config(conf,port) if engine=="sing-box" else canary.local_config(conf,port)
+            if local:
+                add_core_dial(config, local, ip, dest)
+            json.dump(config, f)
         proc=subprocess.Popen([str(core),'run','-c',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=clean)
         try:
             for _ in range(30):
