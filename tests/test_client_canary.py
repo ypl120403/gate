@@ -11,12 +11,40 @@ UUID='00000000-0000-4000-8000-000000000001'
 HOST='owner.example.net'
 
 
-def link(**overrides):
-    raw=json.dumps({'type':'sstp','hostname':'vpn123.opengw.net','port':995,'username':'vpn','password':'vpn'}).encode()
+def link(*, endpoint='vpn123.opengw.net', **overrides):
+    raw=json.dumps({'type':'sstp','hostname':endpoint,'port':995,'username':'vpn','password':'vpn'}).encode()
     enc=base64.b64encode(bytes(x^UUID.encode()[i%len(UUID)] for i,x in enumerate(raw))).decode()
     q={'security':'tls','type':'ws','host':HOST,'sni':HOST,'path':'/video/'+enc,'encryption':'none','fp':'chrome'}
     q.update(overrides)
     return f'vless://{UUID}@edge.example.net:443?'+urlencode(q)+'#test'
+
+
+def test_diagnostic_panel_rebinds_only_the_path():
+    from gate_cross import diagnostic_panel
+    roots = {name:link(path='/').replace('edge.example.net', ip)
+             for name, ip in [('N1','1.1.1.1'),('N2','1.0.0.1'),('S1','8.8.8.8')]}
+    chains = {name:link(endpoint='vpn'+name.lower()+'.example.net') for name in 'ABC'}
+    grid = diagnostic_panel(roots, chains, HOST, 'demo', quarantine=set())
+    assert set(grid) == set(roots)
+    for name in grid:
+        assert set(grid[name]) == {'native','A','B','C'}
+        for arm in chains:
+            out = grid[name][arm]
+            assert out['streamSettings']['wsSettings']['path'] == c.parse_link(
+                chains[arm], HOST, 'demo')[1]['streamSettings']['wsSettings']['path']
+            out['streamSettings']['wsSettings']['path'] = '/'
+            assert out == grid[name]['native']
+    for controls, routes, denied in [
+        (dict(roots, S1=roots['N1']), chains, set()),
+        (dict(roots, N2=link(path='/').replace('edge.example.net','127.0.0.1')), chains, set()),
+        (dict(roots, N2=link()), chains, set()),
+        (roots, dict(chains, B=chains['A']), set()),
+        (roots, dict(chains, C=link(path='/')), set()),
+        (roots, dict(chains, C=link(fp='firefox')), set()),
+        (roots, chains, {('vpnb.example.net',995)}),
+    ]:
+        with pytest.raises(ValueError):
+            diagnostic_panel(controls, routes, HOST, 'demo', quarantine=denied)
 
 
 def test_parse_preserves_native_path_and_uses_isolated_core():

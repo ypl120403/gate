@@ -1,8 +1,54 @@
-"""Compare two different chain endpoints across the same pair of entries."""
+"""Matched native/chain comparisons. The original two-entry protocol stays fixed."""
 
 import copy
+import ipaddress
+import re
 from gate_single_dial import _resolve
 import socket
+
+
+def diagnostic_panel(native_links, chain_links, own_host, deployment, *, quarantine):
+    """Cross vetted, pinned entries with canonical SSTP paths, without dialing.
+
+    N labels identify original subscription controls. S labels are supplementary
+    physical entries, never evidence of success for an original subscription.
+    This is a diagnostic builder, not a route admission or publication path.
+    """
+    from gate_client_canary import parse_link
+
+    if not (1 <= len(native_links) <= 16 and 1 <= len(chain_links) <= 8):
+        raise ValueError("invalid panel size")
+    blocked = set(quarantine)
+    hosts = set()
+    chains = {}
+    for label, link in chain_links.items():
+        route, out = parse_link(link, own_host, deployment)
+        endpoint = (route["host"], route["port"])
+        if not re.fullmatch("[A-H]", label) or endpoint in blocked or route["host"] in hosts:
+            raise ValueError("unknown label, duplicate or quarantined endpoint")
+        hosts.add(route["host"])
+        chains[label] = (route["profile"], out)
+    grids = {}
+    seen = set()
+    for name, link in native_links.items():
+        route, native = parse_link(link, own_host, deployment, native_control=True)
+        edge, = native["settings"]["vnext"]
+        addr = ipaddress.IPv4Address(edge["address"])
+        if (not re.fullmatch("[NS][1-9][0-9]?", name) or not addr.is_global
+                or addr.is_multicast or addr.is_reserved or edge["port"] not in (443, 8443)
+                or (addr, edge["port"]) in seen):
+            raise ValueError("invalid or duplicate physical entry")
+        seen.add((addr, edge["port"]))
+        grid = grids[name] = {"native": native}
+        for label, (profile, chain) in chains.items():
+            if profile != route["profile"]:
+                raise ValueError("different TLS, user or deployment")
+            out = copy.deepcopy(native)
+            # All transport settings except the canonical WebSocket path are
+            # now byte-for-byte the same, including the physical destination.
+            out["streamSettings"]["wsSettings"]["path"] = chain["streamSettings"]["wsSettings"]["path"]
+            grid[label] = out
+    return grids
 
 
 def matrix(pairs):
