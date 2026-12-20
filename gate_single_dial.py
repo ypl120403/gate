@@ -59,6 +59,7 @@ def _reject(listener, stats):
 
 def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dial=None, audit=False):
     clock_start = None
+    operation = "local_accept"
 
     def elapsed():
         return round((time.monotonic() - clock_start) * 1000, 1)
@@ -86,6 +87,7 @@ def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dia
                     stats["dial_start_ms"] = round((clock_start - stats["_exchange_start"]) * 1000, 1)
             family, addr = endpoint
             with socket.socket(family, socket.SOCK_STREAM) as upstream:
+                operation = "core_connect" if core_dial is not None else "entry_connect"
                 upstream.settimeout(4)
                 if core_dial is not None:
                     _core_connect(upstream, core_dial, addr)
@@ -105,10 +107,13 @@ def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dia
                 peer.settimeout(4)
                 sources = [peer, upstream] + ([listener] if audit else [])
                 while not stop.is_set():
+                    operation = "select"
                     for src in select.select(sources, [], [], 0.1)[0]:
                         if src is listener:
+                            operation = "local_accept"
                             _reject(listener, stats)
                             continue
+                        operation = "remote_read" if src is upstream else "client_read"
                         data = src.recv(65536)
                         if stats is not None and data:
                             key = "received" if src is upstream else "sent"
@@ -130,10 +135,12 @@ def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dia
                                 stats["first_eof_ms"] = elapsed()
                                 stats["first_eof"] = "remote_side" if src is upstream else "client_side"
                             return
+                        operation = "client_write" if src is upstream else "remote_write"
                         (peer if src is upstream else upstream).sendall(data)
     except OSError as exc:
         if audit:
             stats["relay_error"] = type(exc).__name__
+            stats["relay_operation"] = operation
             if clock_start is not None:
                 stats["relay_error_ms"] = elapsed()
     finally:

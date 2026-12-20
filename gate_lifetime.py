@@ -11,6 +11,8 @@ from gate_consistency import parse_target, TARGETS
 WAITS = {
     "browse": (0, 1, 2), "idle": (0, 65), "reconnect": (0,), "speed": (0,), "ping": (0,),
     "soak": (0, 20, 25, 25, 75), "active": (0, 35, 35, 35, 40),
+    # Equal ten-minute elapsed load, with or without a three-minute pause.
+    "steady": (0,) + (40,) * 15, "pause": (0,) + (30,) * 14 + (180,),
 }
 
 
@@ -43,8 +45,10 @@ def observe(port, mode, arm, *, trace=None):
 
 
 def exchange(c, mode, clock=time.monotonic, sleep=time.sleep, *, trace=None):
+    from gate_budget import PILOT_BODY
     waits = WAITS[mode]
-    body_limit = 3072 if len(waits) > 3 else 4096
+    # Include the oversize sentinel in the existing per-connection reservation.
+    body_limit = min(3072 if len(waits) > 3 else 4096, PILOT_BODY // len(waits) - 1)
     began = clock()
     if trace is not None:
         trace["_exchange_start"] = began
@@ -62,7 +66,7 @@ def exchange(c, mode, clock=time.monotonic, sleep=time.sleep, *, trace=None):
                 break
             if gap:
                 sleep(gap)
-                if trace is not None and trace.get("first_eof") is not None:
+                if trace is not None and (trace.get("first_eof") or trace.get("relay_error")):
                     report.update(error="closed", failed_phase="during_wait")
                     break
             if c.sock is not original or not original:
@@ -103,6 +107,12 @@ def exchange(c, mode, clock=time.monotonic, sleep=time.sleep, *, trace=None):
             if len(raw) > body_limit:
                 report.update(error="body_limit", failed_phase="response_body")
                 break
+            if getattr(resp, "length", None) not in (0, None):
+                # A bounded HTTPResponse.read(n) can return a truncated body
+                # without raising IncompleteRead, even with a valid-looking IP.
+                report.update(error="truncated_response", failed_phase="response_body")
+                break
+            row["bytes"] = len(raw)
             ip = parse_target(TARGETS["cloudflare"], raw)
             if not ip:
                 report.update(error="invalid_trace", failed_phase="response_body")

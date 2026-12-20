@@ -108,3 +108,42 @@ def test_long_trial_response_bound():
     c.read = lambda n: b"x" * n
     r = exchange(c, "soak", sleep=lambda _: None)
     assert not r["ok"] and r["error"] == "body_limit"
+
+
+def test_ten_minute_modes_match_and_keep_body_reservation():
+    from gate_budget import PILOT_BODY
+    from gate_lifetime import WAITS
+    for mode, longest in [("steady", 40), ("pause", 180)]:
+        elapsed = [0]
+        c = Connection()
+        reads = []
+        def read(n):
+            reads.append(n)
+            return b"h=www.cloudflare.com\nip=1.1.1.1"
+        c.read = read
+        def sleep(n):
+            elapsed[0] += n
+        r = exchange(c, mode, clock=lambda: elapsed[0], sleep=sleep)
+        assert r["ok"] and r["verified_responses"] == r["planned"] == len(reads) == 16
+        assert max(WAITS[mode]) == longest and r["duration_s"] == 600
+        assert sum(reads) <= PILOT_BODY
+
+
+def test_truncated_trace_with_valid_ip_is_not_a_success():
+    from gate_entry_probe import failure_scope
+    c = Connection()
+    c.length = 100
+    r = exchange(c, "reconnect")
+    assert not r["ok"] and r["verified_responses"] == 0
+    assert failure_scope(dict(r, transport={"received": 1024})) == "truncated_response"
+
+
+def test_remote_reset_during_pause_does_not_send_again():
+    from gate_entry_probe import failure_scope
+    trace = {}
+    def wait(gap):
+        if gap == 180:
+            trace.update(relay_error="ConnectionResetError", relay_operation="remote_read")
+    r = exchange(Connection(), "pause", sleep=wait, trace=trace)
+    assert r["attempts"] == r["verified_responses"] == 15
+    assert not r["ok"] and failure_scope(dict(r, transport=trace)) == "closed_during_pause"

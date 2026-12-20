@@ -153,12 +153,16 @@ def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None,engin
                 time.sleep(0.5)
                 stats.pop("_exchange_start", None)
                 result["transport"] = dict(stats)
-                if not result["ok"] and stats.get("first_eof") == "remote_side" and "dial_start_ms" in stats:
+                if not result["ok"] and "dial_start_ms" in stats:
                     complete = [r["completed_ms"] for r in result["rows"] if "completed_ms" in r]
-                    if complete:
+                    if complete and stats.get("first_eof") == "remote_side":
                         gap = stats["dial_start_ms"] + stats["first_eof_ms"] - complete[-1]
                         if gap >= 0:
                             result["remote_eof_after_response_ms"] = round(gap, 1)
+                    if complete and stats.get("relay_operation") == "remote_read":
+                        gap = stats["dial_start_ms"] + stats["relay_error_ms"] - complete[-1]
+                        if gap >= 0:
+                            result["remote_read_error_after_response_ms"] = round(gap, 1)
                 if not result["ok"]:
                     from gate_entry_probe import failure_scope
                     result["failure_scope"] = failure_scope(result)

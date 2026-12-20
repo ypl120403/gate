@@ -47,6 +47,8 @@ def failure_scope(report):
         return "core_no_reply"
     if report.get("error") == "exit_changed":
         return "exit_drift"
+    if report.get("error") == "truncated_response":
+        return "truncated_response"
     if report.get("verified_responses", 0) > 0:
         last = report["rows"][-1]
         if last.get("will_close") and report.get("failed_phase") == "before_wait":
