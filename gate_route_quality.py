@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import statistics
 import re
 import ipaddress
 from dataclasses import dataclass
@@ -29,6 +30,24 @@ class Route:
     latency_ms: float
     valid_until: float
     expected_exit: str | None = None
+    slowest_ms: float | None = None
+
+    @property
+    def selection_cost(self):
+        """End-to-end HTTPS cost. Keep the measured median separate for reporting."""
+        worst = self.slowest_ms if self.slowest_ms is not None else self.latency_ms
+        return self.latency_ms + (worst - self.latency_ms) / 4
+
+
+def rank_verified(routes):
+    """Prefer lower measured cost. Within the noise band preserve stable 443/entry order."""
+    pending = sorted(routes, key=lambda r: (r.selection_cost, r.entry))
+    while pending:
+        floor = pending[0].selection_cost
+        ceiling = floor + max(50, floor * .10)
+        end = next((i for i, r in enumerate(pending) if r.selection_cost > ceiling), len(pending))
+        yield from sorted(pending[:end], key=lambda r: (r.entry.rsplit(":", 1)[-1] != "443", r.entry))
+        pending = pending[end:]
 
 
 def number(value, low, high):
@@ -128,29 +147,25 @@ def eligible_routes(raw, profile, entries, now, *, native_control_raw=None, requ
         if require_native_control:
             native = controls[cost.route_digest(row)]
             valid_until = min(valid_until, native['telemetry']['start']+MAX_AGE)
-        route=Route(entry,host,port,stamps[-1],sorted(times)[len(times)//2],valid_until,str(expected))
-        if require_native_control and keep_backups:
-            backups.setdefault((host, port), []).append((route, target))
-        old=best.get((host,port))
-        # With paired admission, do not rotate otherwise-qualified entries
-        # every hour merely because of a small latency fluctuation.
+        route = Route(entry, host, port, stamps[-1], statistics.median(times),
+                      valid_until, str(expected), max(times))
         if require_native_control:
-            better = old is None or route.entry < old.entry
-        else:
-            better = old is None or (route.latency_ms, -route.observed_at, route.entry) < (old.latency_ms,-old.observed_at,old.entry)
-        if better:
-            best[(host,port)]=route
-    if require_native_control and keep_backups:
+            backups.setdefault((host, port), []).append((route, target))
+            continue
+        old = best.get((host, port))
+        if old is None or (route.latency_ms, -route.observed_at, route.entry) < (
+                old.latency_ms, -old.observed_at, old.entry):
+            best[(host, port)] = route
+    if require_native_control:
         result = []
-        for key, candidates in sorted(backups.items()):
-            # Never switch to a different exit or compare unlike workloads.
+        for _, candidates in sorted(backups.items()):
+            # An entry change must never change the measured exit or target.
             if len({(r.expected_exit, target) for r, target in candidates}) != 1:
                 continue
-            ranked = sorted((r for r, _ in candidates), key=lambda r: (
-                r.entry.rsplit(":", 1)[-1] != "443", r.entry))
-            result.extend(ranked[:3])
+            ranked = list(rank_verified(r for r, _ in candidates))
+            result.extend(ranked[:3 if keep_backups else 1])
         return tuple(result)
-    return tuple(sorted(best.values(),key=lambda x:(x.host,x.port)))
+    return tuple(sorted(best.values(), key=lambda x: (x.host, x.port)))
 
 
 def choose(cfg, node, now):

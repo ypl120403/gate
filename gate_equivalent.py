@@ -84,7 +84,7 @@ def stage(pairs, profile, target, now, qualified, residential_until, quarantine,
         entry = selected.entry
         result, pair, ip = entries[entry]
         line = entry + "#" + stable_route_remark(entry, *key) + "$sstp://vpn:vpn@" + key[0] + ":" + str(key[1])
-        row = (pair["chain"]["median_ms"], line)
+        row = (selected.selection_cost, line)
         groups["specified"][ip] = min(row, groups["specified"].get(ip, row))
         binding = {"entry": entry, "host": key[0], "port": key[1]}
         if verdict(result.get("consistency"), binding, now, ip, profile=profile) != "consistent":

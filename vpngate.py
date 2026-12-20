@@ -1516,7 +1516,7 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
         for host_key, (code, node) in best_by_host.items():
             route = gate_route_quality.choose(cfg, node, now)
             if route.expected_exit:
-                rank = (-stability_score(node), route.latency_ms, host_key)
+                rank = (-stability_score(node), route.selection_cost, host_key)
                 key = route.expected_exit
                 if key not in best_by_exit or rank < best_by_exit[key]:
                     best_by_exit[key] = rank
@@ -1554,7 +1554,7 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
             if cfg.require_route_evidence:
                 route = gate_route_quality.choose(cfg, node, now)
                 return (node.get("residential") != "residential", -stability_score(node),
-                        route.latency_ms, str(node.get("host")), node.get("port"))
+                        route.selection_cost, str(node.get("host")), node.get("port"))
             return publish_sort_key(node)
         best = sorted(range(len(selected)), key=ranking)[:cap]
         keep = set(best)
