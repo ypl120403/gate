@@ -578,7 +578,7 @@ class Config:
                     os.environ.get("GATE_RUNTIME_EVIDENCE_JSON", ""),
                     os.environ.get("GATE_RUNTIME_PROFILE", ""), edge_hosts, time.time(),
                     native_control_raw=os.environ.get("GATE_NATIVE_CONTROL_JSON", ""),
-                    require_native_control=paired == "true")
+                    require_native_control=paired == "true", keep_backups=paired == "true")
             except (ValueError, TypeError, OverflowError, RecursionError):
                 raise ConfigError("完整线路实测证据无效或缺失；零检测请求") from None
             if not routes:

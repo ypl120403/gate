@@ -39,7 +39,8 @@ def test_loopback_single_connection(monkeypatch, armed):
         server.listen()
         server.settimeout(1)
         monkeypatch.setattr(dial, "_resolve", lambda *a: (socket.AF_INET, server.getsockname()))
-        with dial.single_dial(conf) as arm:
+        stats = {}
+        with dial.single_dial(conf, stats=stats) as arm:
             assert conf["streamSettings"] == original
             row = conf["settings"]["vnext"][0]
             endpoint = (row["address"], row["port"])
@@ -54,6 +55,7 @@ def test_loopback_single_connection(monkeypatch, armed):
                         assert peer.recv(1) == b"a"
                         peer.sendall(b"b")
                         assert client.recv(1) == b"b"
+                        assert stats == dict(entry_tcp=True, sent=1, received=1)
                 else:
                     assert client.recv(1) == b""
                 with pytest.raises(OSError):

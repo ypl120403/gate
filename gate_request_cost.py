@@ -10,9 +10,6 @@ import json
 import re
 
 MAX_PAIR_GAP = 15 * 60
-# Equal number of successful controlled transactions; allow at most 25% overhead.
-OVERHEAD_NUMERATOR = 5
-OVERHEAD_DENOMINATOR = 4
 
 
 def route_digest(row):
@@ -78,4 +75,5 @@ def compare(gate, controls, now):
                    ('cpu_errors', 'disconnect_errors', 'internal_errors'))
             or type(t['requests']) is not int or not len(samples) <= t['requests'] <= 2*len(samples)):
         return False
-    return OVERHEAD_DENOMINATOR * gate['telemetry']['requests'] <= OVERHEAD_NUMERATOR * t['requests']
+    # An inflated baseline cannot legitimize retries on the chain.
+    return gate['telemetry']['requests'] == t['requests'] == len(samples)

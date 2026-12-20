@@ -57,29 +57,35 @@ def stage(pairs, profile, target, now, qualified, residential_until, quarantine,
         raise ValueError("limit")
     groups = {k: {} for k in ("ordinary", "specified", "ai", "residential")}
     blocked = set(quarantine)
+    candidates = {}
+    failed = set()
     for result in pairs:
         r = result["arms"]["chain"]["report"]["route"]
         key = (r["host"], r["port"])
         try:
             pair = inspect_pair(result, profile, target, now)
         except (ValueError, TypeError, KeyError):
-            blocked.add(key)
+            failed.add((key, r.get("entry")))
             continue
         entry = pair["native"]["entry"]
         ordinary = entry + "#" + stable_route_remark(entry, "native", 0)
         groups["ordinary"][entry] = (pair["native"]["median_ms"], ordinary)
         ip = pair["chain"]["exit"]
-        if not any(
-            (q.entry, q.host, q.port, q.expected_exit) == (entry, *key, ip) and q.observed_at <= now <= q.valid_until
-            for q in qualified
-        ):
+        candidates.setdefault(key, {})[entry] = (result, pair, ip)
+    for key, entries in candidates.items():
+        if key in blocked or len({row[2] for row in entries.values()}) != 1:
             continue
+        selected = next((q for q in qualified if (q.host, q.port) == key
+                         and q.entry in entries and (key, q.entry) not in failed
+                         and q.observed_at <= now <= q.valid_until
+                         and q.expected_exit == entries[q.entry][2]), None)
+        if selected is None:
+            continue
+        entry = selected.entry
+        result, pair, ip = entries[entry]
         line = entry + "#" + stable_route_remark(entry, *key) + "$sstp://vpn:vpn@" + key[0] + ":" + str(key[1])
         row = (pair["chain"]["median_ms"], line)
         groups["specified"][key] = row
-        # Replacing a route must also remove any prior labels for the same endpoint.
-        for label in ("ai", "residential"):
-            groups[label].pop(key, None)
         binding = {"entry": entry, "host": key[0], "port": key[1]}
         if verdict(result.get("consistency"), binding, now, ip, profile=profile) != "consistent":
             continue

@@ -30,7 +30,7 @@ def _resolve(host, port):
     return rows[0][0], rows[0][4]
 
 
-def _relay(listener, endpoint, armed, stop, interface=None):
+def _relay(listener, endpoint, armed, stop, interface=None, stats=None):
     try:
         listener.settimeout(0.1)
         while not stop.is_set():
@@ -54,10 +54,15 @@ def _relay(listener, endpoint, armed, stop, interface=None):
                     upstream.setsockopt(socket.IPPROTO_IP, 31, index.to_bytes(4, "big"))
                     upstream.bind((local, 0))
                 upstream.connect(addr)
+                if stats is not None:
+                    stats["entry_tcp"] = True
                 peer.settimeout(4)
                 while not stop.is_set():
                     for src in select.select([peer, upstream], [], [], 0.1)[0]:
                         data = src.recv(65536)
+                        if stats is not None and data:
+                            key = "received" if src is upstream else "sent"
+                            stats[key] = stats.get(key, 0) + len(data)
                         if not data:
                             return
                         (peer if src is upstream else upstream).sendall(data)
@@ -67,7 +72,7 @@ def _relay(listener, endpoint, armed, stop, interface=None):
 
 
 @contextmanager
-def single_dial(conf, interface=None):
+def single_dial(conf, interface=None, *, stats=None):
     (server,) = conf["settings"]["vnext"]
     stream = conf["streamSettings"]
     if (
@@ -91,7 +96,7 @@ def single_dial(conf, interface=None):
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         server["address"], server["port"] = listener.getsockname()
-        worker = threading.Thread(target=_relay, args=(listener, endpoint, armed, stop, interface), daemon=True)
+        worker = threading.Thread(target=_relay, args=(listener, endpoint, armed, stop, interface, stats), daemon=True)
         worker.start()
         try:
             yield armed.set

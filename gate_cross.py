@@ -21,15 +21,17 @@ def matrix(pairs):
     for control, _, route in pairs:
         edge = control["settings"]["vnext"][0]
         family, addr = _resolve(edge["address"], edge["port"])
-        if family != socket.AF_INET or edge["port"] != 443:
+        if family != socket.AF_INET or edge["port"] not in (443, 8443):
             raise ValueError("IPv4 TLS entry required")
         batch = {}
         for label, source in zip(("native", "A", "B"), (control, pairs[0][1], pairs[1][1]), strict=True):
             out = copy.deepcopy(source)
             server = out["settings"]["vnext"][0]
-            if server["port"] != edge["port"] or server["users"] != edge["users"]:
+            if (server["port"] not in (443, 8443) or server["users"] != edge["users"]
+                    or out["streamSettings"].get("tlsSettings") != control["streamSettings"].get("tlsSettings")
+                    or out["streamSettings"]["wsSettings"].get("headers") != control["streamSettings"]["wsSettings"].get("headers")):
                 raise ValueError("route mismatch")
-            server["address"] = addr[0]
+            server["address"], server["port"] = addr[0], edge["port"]
             batch[label] = out
         grids.append(batch)
     if grids[0]["native"] == grids[1]["native"]:

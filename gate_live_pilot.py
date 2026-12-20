@@ -78,16 +78,39 @@ def profile(token):
             raise ValueError('unsupported native configuration; no approximation')
         return dict(project_host=HOST,uuid_value=uid,fingerprint=v['Fingerprint'],alpn=v['ALPN'],deployment=deployment)
 
-def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None):
+def singbox_config(conf, port):
+    """Translate only the strict WS/TLS template after redirect to the one-shot relay."""
+    edge, = conf["settings"]["vnext"]
+    stream = conf["streamSettings"]
+    tls, ws = stream["tlsSettings"], stream["wsSettings"]
+    if (edge["address"] != "127.0.0.1" or tls.get("fingerprint") != "chrome"
+            or tls.get("alpn") or tls.get("allowInsecure") is not False
+            or tls["serverName"] != HOST or ws["headers"]["Host"] != HOST):
+        raise ValueError("unsupported pilot profile")
+    user, = edge["users"]
+    outbound = dict(type="vless", server=edge["address"], server_port=edge["port"],
+                    uuid=user["id"], packet_encoding="xudp",
+                    tls=dict(enabled=True, server_name=HOST, insecure=False,
+                             utls=dict(enabled=True, fingerprint="chrome")),
+                    transport=dict(type="ws", path=ws["path"], headers=ws["headers"]))
+    return {"log":{"disabled":True}, "inbounds":[dict(type="http",listen="127.0.0.1",listen_port=port)],
+            "outbounds":[outbound]}
+
+
+def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None,engine="xray"):
     conf=copy.deepcopy(outbound)
     conf['streamSettings']['wsSettings']['headers'].update({'X-Gate-Run':nonce,'X-Gate-Sample':str(index)})
     clean={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','LC_ALL','TMPDIR','SYSTEMROOT')}
-    with single_dial(conf, interface) as arm, tempfile.TemporaryDirectory(prefix='gate-live-pilot-') as tmp:
+    if engine not in ("xray", "sing-box") or (engine == "sing-box" and workload is None):
+        raise ValueError("unsupported client mode")
+    stats = {}
+    dial = single_dial(conf, interface, stats=stats)
+    with dial as arm, tempfile.TemporaryDirectory(prefix='gate-live-pilot-') as tmp:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
         path=Path(tmp)/'config.json'
         with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w',encoding='utf8') as f:
-            json.dump(canary.local_config(conf,port),f)
+            json.dump(singbox_config(conf,port) if engine=="sing-box" else canary.local_config(conf,port),f)
         proc=subprocess.Popen([str(core),'run','-c',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=clean)
         try:
             for _ in range(30):
@@ -99,7 +122,12 @@ def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None):
             else:raise ValueError('client startup timeout')
             if workload is not None:
                 from gate_lifetime import observe
-                return observe(port,workload,arm)
+                result = observe(port,workload,arm)
+                result["transport"] = dict(stats)
+                if not result["ok"]:
+                    from gate_entry_probe import failure_scope
+                    result["failure_scope"] = failure_scope(result)
+                return result
             send = measure._curl_sample
 
             def authorized_send(*args, **kwargs):

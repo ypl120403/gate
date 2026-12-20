@@ -44,7 +44,7 @@ def unique(pairs):
     return result
 
 
-def eligible_routes(raw, profile, entries, now, *, native_control_raw=None, require_native_control=False):
+def eligible_routes(raw, profile, entries, now, *, native_control_raw=None, require_native_control=False, keep_backups=False):
     """Return one qualified route per exact SSTP endpoint; unknown is not good.
 
     Require an explicitly trusted private report, profile match, independent
@@ -67,6 +67,7 @@ def eligible_routes(raw, profile, entries, now, *, native_control_raw=None, requ
     allowed = set(entries)
     seen = set()
     best = {}
+    backups = {}
     for row in data['routes']:
         if not isinstance(row, dict) or set(row) != {'entry','host','port','target','expected_exit','samples','telemetry'}:
             raise ValueError('invalid route evidence fields')
@@ -128,6 +129,8 @@ def eligible_routes(raw, profile, entries, now, *, native_control_raw=None, requ
             native = controls[cost.route_digest(row)]
             valid_until = min(valid_until, native['telemetry']['start']+MAX_AGE)
         route=Route(entry,host,port,stamps[-1],sorted(times)[len(times)//2],valid_until,str(expected))
+        if require_native_control and keep_backups:
+            backups.setdefault((host, port), []).append((route, target))
         old=best.get((host,port))
         # With paired admission, do not rotate otherwise-qualified entries
         # every hour merely because of a small latency fluctuation.
@@ -137,6 +140,16 @@ def eligible_routes(raw, profile, entries, now, *, native_control_raw=None, requ
             better = old is None or (route.latency_ms, -route.observed_at, route.entry) < (old.latency_ms,-old.observed_at,old.entry)
         if better:
             best[(host,port)]=route
+    if require_native_control and keep_backups:
+        result = []
+        for key, candidates in sorted(backups.items()):
+            # Never switch to a different exit or compare unlike workloads.
+            if len({(r.expected_exit, target) for r, target in candidates}) != 1:
+                continue
+            ranked = sorted((r for r, _ in candidates), key=lambda r: (
+                r.entry.rsplit(":", 1)[-1] != "443", r.entry))
+            result.extend(ranked[:3])
+        return tuple(result)
     return tuple(sorted(best.values(),key=lambda x:(x.host,x.port)))
 
 
