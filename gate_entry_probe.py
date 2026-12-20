@@ -45,6 +45,15 @@ def failure_scope(report):
         return "entry_tls_alert"
     if stats.get("core_connect") and stats.get("sent") and not stats.get("received"):
         return "core_no_reply"
+    if report.get("error") == "exit_changed":
+        return "exit_drift"
+    if report.get("verified_responses", 0) > 0:
+        last = report["rows"][-1]
+        if last.get("will_close") and report.get("failed_phase") == "before_wait":
+            return "target_announced_close"
+        if report.get("failed_phase") == "during_wait":
+            return "closed_during_pause"
+        return "reuse_failure"
     if report.get("attempts", 0):
         return "after_target_tls"
     return "unresolved_before_target_http"

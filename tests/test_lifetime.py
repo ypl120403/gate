@@ -55,3 +55,56 @@ def test_eof_during_inner_tls_does_not_count_as_http():
 
     r = exchange(Fail(), "reconnect")
     assert r["attempts"] == 0 and r["failed_phase"] == "target_tls" and not r["ok"]
+
+
+def test_active_and_pause_are_matched_without_automatic_reconnect():
+    from gate_lifetime import WAITS
+    for mode in ("active", "soak"):
+        elapsed = [0]
+        def pause(n):
+            elapsed[0] += n
+        r = exchange(Connection(), mode, clock=lambda: elapsed[0], sleep=pause)
+        assert r["ok"] and r["verified_responses"] == r["planned"] == 5
+        assert r["duration_s"] == 145
+        assert [x["gap_s"] for x in r["rows"]] == list(WAITS[mode])
+        assert r["rows"][-1]["completed_ms"] == 145000
+        assert "pending_gap_s" not in r
+
+
+def test_remote_close_while_idle_makes_no_new_request():
+    from gate_entry_probe import failure_scope
+    trace = {}
+    def wait(gap):
+        if gap == 75:
+            trace["first_eof"] = "remote_side"
+    r = exchange(Connection(), "soak", sleep=wait, trace=trace)
+    r["transport"] = trace
+    assert r["attempts"] == r["verified_responses"] == 4
+    assert not r["ok"] and failure_scope(r) == "closed_during_pause"
+    assert r["pending_gap_s"] == 75
+
+
+def test_declared_close_and_exit_change_are_distinct():
+    from gate_entry_probe import failure_scope
+    class Closing(Connection):
+        will_close = True
+
+        def getresponse(self):
+            self.sock = None
+            return self
+
+    report = exchange(Closing(), "active", sleep=lambda _: None)
+    assert failure_scope(dict(report, transport={"received": 512})) == "target_announced_close"
+    c = Connection()
+    bodies = iter([b"h=www.cloudflare.com\nip=1.1.1.1", b"h=www.cloudflare.com\nip=8.8.8.8"])
+    c.read = lambda _: next(bodies)
+    r = exchange(c, "active", sleep=lambda _: None)
+    assert not r["ok"] and r["distinct_ips"] == 2 and r["attempts"] == 2
+    assert failure_scope(dict(r, transport={"received": 512})) == "exit_drift"
+
+
+def test_long_trial_response_bound():
+    c = Connection()
+    c.read = lambda n: b"x" * n
+    r = exchange(c, "soak", sleep=lambda _: None)
+    assert not r["ok"] and r["error"] == "body_limit"

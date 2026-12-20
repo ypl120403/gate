@@ -147,11 +147,18 @@ def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None,engin
             else:raise ValueError('client startup timeout')
             if workload is not None:
                 from gate_lifetime import observe
-                result = observe(port,workload,arm)
+                result = observe(port,workload,arm,trace=stats)
                 # Allow the isolated core to finish or attempt an immediate
                 # redial. Additional accepts are closed locally, never sent.
                 time.sleep(0.5)
+                stats.pop("_exchange_start", None)
                 result["transport"] = dict(stats)
+                if not result["ok"] and stats.get("first_eof") == "remote_side" and "dial_start_ms" in stats:
+                    complete = [r["completed_ms"] for r in result["rows"] if "completed_ms" in r]
+                    if complete:
+                        gap = stats["dial_start_ms"] + stats["first_eof_ms"] - complete[-1]
+                        if gap >= 0:
+                            result["remote_eof_after_response_ms"] = round(gap, 1)
                 if not result["ok"]:
                     from gate_entry_probe import failure_scope
                     result["failure_scope"] = failure_scope(result)

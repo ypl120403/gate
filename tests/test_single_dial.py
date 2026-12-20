@@ -92,3 +92,26 @@ def test_redial_is_counted_and_never_forwarded(monkeypatch):
         server.settimeout(.1)
         with pytest.raises(socket.timeout):
             server.accept()
+
+
+def test_fragmented_first_flight_has_one_timeline_and_no_body(monkeypatch):
+    import time
+    conf = config()
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(1)
+        monkeypatch.setattr(dial, "_resolve", lambda *a: (socket.AF_INET, server.getsockname()))
+        trace = {"_exchange_start": time.monotonic()}
+        with dial.single_dial(conf, stats=trace, audit=True) as arm:
+            dest = conf["settings"]["vnext"][0]
+            arm()
+            with socket.create_connection((dest["address"], dest["port"]), timeout=1) as client:
+                with server.accept()[0] as peer:
+                    for octet in b"\x16\x03\x03\x00\x10\x02":
+                        peer.sendall(bytes([octet]))
+                        assert client.recv(1) == bytes([octet])
+                assert client.recv(1) == b""
+        assert trace["server_hello"] and trace["dial_start_ms"] >= 0
+        assert trace["entry_tcp_ms"] <= trace["first_received_ms"] <= trace["server_hello_ms"] <= trace["first_eof_ms"]
+        assert not any(isinstance(v, (bytes, bytearray)) for v in trace.values())

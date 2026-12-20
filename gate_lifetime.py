@@ -6,6 +6,14 @@ import time
 from gate_consistency import parse_target, TARGETS
 
 
+# Both long workloads do five requests on a single socket, with 145 s of
+# planned pauses. The isolated final gap in soak is deliberately over 60 s.
+WAITS = {
+    "browse": (0, 1, 2), "idle": (0, 65), "reconnect": (0,), "speed": (0,), "ping": (0,),
+    "soak": (0, 20, 25, 25, 75), "active": (0, 35, 35, 35, 40),
+}
+
+
 class MeasuredConnection(http.client.HTTPSConnection):
     phase = "local_proxy"
 
@@ -17,10 +25,10 @@ class MeasuredConnection(http.client.HTTPSConnection):
         self.phase = "target_tls"
 
 
-def observe(port, mode, arm):
+def observe(port, mode, arm, *, trace=None):
     from gate_budget import consume_pilot
 
-    if mode not in ("browse", "idle", "reconnect", "ping", "speed"):
+    if mode not in WAITS:
         raise ValueError("unapproved workload")
     consume_pilot()
     arm()
@@ -29,26 +37,36 @@ def observe(port, mode, arm):
     c.set_tunnel(host, 443)
     c.auto_open = False
     try:
-        return exchange(c, mode)
+        return exchange(c, mode, trace=trace)
     finally:
         c.close()
 
 
-def exchange(c, mode, clock=time.monotonic, sleep=time.sleep):
-    waits = {"browse": [0, 1, 2], "idle": [0, 65], "reconnect": [0], "speed": [0], "ping": [0]}[mode]
+def exchange(c, mode, clock=time.monotonic, sleep=time.sleep, *, trace=None):
+    waits = WAITS[mode]
+    body_limit = 3072 if len(waits) > 3 else 4096
     began = clock()
+    if trace is not None:
+        trace["_exchange_start"] = began
     rows = []
     ips = set()
-    report = {"ok": False, "rows": rows, "attempts": 0}
+    report = {"ok": False, "rows": rows, "attempts": 0, "planned": len(waits)}
     try:
         c.connect()
         report["tls_ms"] = round((clock() - began) * 1000, 1)
         original = c.sock
         for gap in waits:
+            report["pending_gap_s"] = gap
+            if c.sock is not original or not original:
+                report.update(error="closed", failed_phase="before_wait")
+                break
             if gap:
                 sleep(gap)
+                if trace is not None and trace.get("first_eof") is not None:
+                    report.update(error="closed", failed_phase="during_wait")
+                    break
             if c.sock is not original or not original:
-                report["error"] = "closed"
+                report.update(error="closed", failed_phase="during_wait")
                 break
             start = clock()
             report["attempts"] += 1
@@ -62,7 +80,9 @@ def exchange(c, mode, clock=time.monotonic, sleep=time.sleep):
             resp = c.getresponse()
             c.phase = "response_body"
             elapsed = clock() - start
-            row = {"status": resp.status, "ttfb_ms": round(elapsed * 1000, 1)}
+            row = {"status": resp.status, "ttfb_ms": round(elapsed * 1000, 1),
+                   "gap_s": gap, "request_at_ms": round((start - began) * 1000, 1),
+                   "will_close": bool(getattr(resp, "will_close", False))}
             rows.append(row)
             if mode == "ping" and resp.status == 204:
                 row["verified"] = True
@@ -79,20 +99,27 @@ def exchange(c, mode, clock=time.monotonic, sleep=time.sleep):
             if resp.status != 200 or mode in ("ping", "speed"):
                 report["status"] = resp.status
                 break
-            raw = resp.read(4097)
-            if len(raw) > 4096:
+            raw = resp.read(body_limit + 1)
+            if len(raw) > body_limit:
+                report.update(error="body_limit", failed_phase="response_body")
                 break
             ip = parse_target(TARGETS["cloudflare"], raw)
             if not ip:
+                report.update(error="invalid_trace", failed_phase="response_body")
                 break
             ips.add(ip)
-            row["verified"] = True
+            row.update(verified=True, completed_ms=round((clock() - began) * 1000, 1))
             if len(ips) > 1:
+                report.update(error="exit_changed", failed_phase="exit_check")
                 break
         else:
+            report.pop("pending_gap_s", None)
             report["ok"] = True
     except (OSError, http.client.HTTPException) as exc:
         report["error"] = type(exc).__name__
         report["failed_phase"] = getattr(c, "phase", "unknown")
+    if rows:
+        report["initial_response_ms"] = round(rows[0]["request_at_ms"] + rows[0]["ttfb_ms"], 1)
+    report["verified_responses"] = sum(row.get("verified") is True for row in rows)
     report.update(distinct_ips=len(ips), duration_s=round(clock() - began, 3))
     return report

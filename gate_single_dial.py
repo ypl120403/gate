@@ -5,6 +5,7 @@ import ipaddress
 import select
 import socket
 import threading
+import time
 from contextlib import contextmanager
 
 
@@ -57,6 +58,11 @@ def _reject(listener, stats):
 
 
 def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dial=None, audit=False):
+    clock_start = None
+
+    def elapsed():
+        return round((time.monotonic() - clock_start) * 1000, 1)
+
     try:
         listener.settimeout(0.1)
         while not stop.is_set():
@@ -72,8 +78,12 @@ def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dia
                 listener.close()
             if not armed.is_set() or stop.is_set():
                 return
+            clock_start = time.monotonic()
+            prefix = bytearray()
             if audit:
                 stats["upstream_attempts"] = 1
+                if "_exchange_start" in stats:
+                    stats["dial_start_ms"] = round((clock_start - stats["_exchange_start"]) * 1000, 1)
             family, addr = endpoint
             with socket.socket(family, socket.SOCK_STREAM) as upstream:
                 upstream.settimeout(4)
@@ -90,6 +100,8 @@ def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dia
                     upstream.connect(addr)
                     if stats is not None:
                         stats["entry_tcp"] = True
+                if audit:
+                    stats["core_connect_ms" if core_dial else "entry_tcp_ms"] = elapsed()
                 peer.settimeout(4)
                 sources = [peer, upstream] + ([listener] if audit else [])
                 while not stop.is_set():
@@ -100,20 +112,30 @@ def _relay(listener, endpoint, armed, stop, interface=None, stats=None, core_dia
                         data = src.recv(65536)
                         if stats is not None and data:
                             key = "received" if src is upstream else "sent"
-                            if key == "received" and not stats.get(key) and len(data) >= 6 and data[1] == 3:
-                                if data[0] == 22 and data[5] == 2:
-                                    stats["server_hello"] = True
-                                elif data[0] == 21:
-                                    stats["tls_alert"] = True
+                            if audit and not stats.get(key):
+                                stats["first_" + key + "_ms"] = elapsed()
+                            if key == "received" and len(prefix) < 6:
+                                # Only the first TLS record header and message type, even if split.
+                                prefix.extend(data[:6-len(prefix)])
+                                if len(prefix) == 6 and prefix[1] == 3:
+                                    if prefix[0] == 22 and prefix[5] == 2:
+                                        stats["server_hello"] = True
+                                        if audit:
+                                            stats["server_hello_ms"] = elapsed()
+                                    elif prefix[0] == 21:
+                                        stats["tls_alert"] = True
                             stats[key] = stats.get(key, 0) + len(data)
                         if not data:
                             if audit:
+                                stats["first_eof_ms"] = elapsed()
                                 stats["first_eof"] = "remote_side" if src is upstream else "client_side"
                             return
                         (peer if src is upstream else upstream).sendall(data)
     except OSError as exc:
         if audit:
             stats["relay_error"] = type(exc).__name__
+            if clock_start is not None:
+                stats["relay_error_ms"] = elapsed()
     finally:
         if audit:
             while not stop.is_set():
