@@ -97,7 +97,31 @@ def validate_state(state,profile,now):
     return state
 
 
-def cycle(state,candidates,*,profile,now,measure,attest,quarantine=(),limit=1,clock=None):
+def _hold_failed_sessions(records, observations, profile, now):
+    """Invalidate only a failed physical entry + SSTP endpoint, never a whole country or host."""
+    from gate_session_evidence import failed_binding
+    for observation in observations:
+        failure = failed_binding(observation, profile, now)
+        if failure is None:
+            continue
+        k, stamp = failure
+        entry, host, port = k
+        if (not isinstance(entry, str) or not isinstance(host, str)
+                or vpngate.normalize_endpoint(entry) != entry or vpngate.normalize_hostname(host) != host
+                or type(port) is not int or not 1 <= port <= 65535):
+            raise ValueError("invalid session route")
+        old = records.get(k)
+        if old and old["updated_at"] >= stamp:
+            continue  # replay or a newer probe already superseded this observation
+        if not old and (stamp + RETRY <= now or len(records) >= MAX_STATE):
+            continue
+        # Do not extend a cooldown through replay or create success evidence.
+        records[k] = dict(entry=entry, host=host, port=port, failures=max(1, old["failures"] if old else 0),
+                          retry_at=max(stamp + RETRY, old["retry_at"] if old else 0),
+                          updated_at=stamp, evidence=None)
+
+
+def cycle(state,candidates,*,profile,now,measure,attest,quarantine=(),limit=1,clock=None,session_pairs=()):
     """Measure bounded fresh candidates; no retries or fallback to untested pairs.
 
     measure(candidate) returns an incomplete real canary report or raises.
@@ -110,6 +134,10 @@ def cycle(state,candidates,*,profile,now,measure,attest,quarantine=(),limit=1,cl
     clock=clock or (lambda:now)
     state=copy.deepcopy(validate_state(state,profile,now))
     records={key(r):r for r in state['records']}
+    if session_pairs:
+        if not isinstance(session_pairs, (list, tuple)) or len(session_pairs) > MAX_STATE:
+            raise ValueError("invalid number of session pairs")
+        _hold_failed_sessions(records, session_pairs, profile, now)
     blocked=set(quarantine)
     attempted=0
     success=0

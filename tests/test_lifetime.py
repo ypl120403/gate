@@ -147,3 +147,24 @@ def test_remote_reset_during_pause_does_not_send_again():
     r = exchange(Connection(), "pause", sleep=wait, trace=trace)
     assert r["attempts"] == r["verified_responses"] == 15
     assert not r["ok"] and failure_scope(dict(r, transport=trace)) == "closed_during_pause"
+
+
+def test_timeout_separates_second_request_activity_from_the_handshake():
+    trace = {"sent": 3000, "received": 8000}
+    class Timeout(Connection):
+        attempts = 0
+
+        def request(self, *args, **kwargs):
+            self.attempts += 1
+            trace["sent"] += 102
+
+        def getresponse(self):
+            if self.attempts == 2:
+                raise TimeoutError
+            trace["received"] += 900
+            return self
+    r = exchange(Timeout(), "browse", trace=trace, sleep=lambda _:None)
+    assert r["failed_phase"] == "response_headers" and r["verified_responses"] == 1
+    assert r["unanswered_request"]["number"] == 2
+    assert r["unanswered_request"]["from_client"] == 102
+    assert r["unanswered_request"]["from_entry"] == 0

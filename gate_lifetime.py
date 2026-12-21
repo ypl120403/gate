@@ -55,6 +55,8 @@ def exchange(c, mode, clock=time.monotonic, sleep=time.sleep, *, trace=None):
     rows = []
     ips = set()
     report = {"ok": False, "rows": rows, "attempts": 0, "planned": len(waits)}
+    request_start = None
+    counters = None
     try:
         c.connect()
         report["tls_ms"] = round((clock() - began) * 1000, 1)
@@ -74,6 +76,9 @@ def exchange(c, mode, clock=time.monotonic, sleep=time.sleep, *, trace=None):
                 break
             start = clock()
             report["attempts"] += 1
+            request_start = start
+            if trace is not None:
+                counters = (trace.get("sent", 0), trace.get("received", 0))
             path = {"ping": "/generate_204", "speed": "/50mb.test"}.get(mode, "/cdn-cgi/trace")
             headers = {"Accept-Encoding": "identity"}
             if mode == "speed":
@@ -128,6 +133,15 @@ def exchange(c, mode, clock=time.monotonic, sleep=time.sleep, *, trace=None):
     except (OSError, http.client.HTTPException) as exc:
         report["error"] = type(exc).__name__
         report["failed_phase"] = getattr(c, "phase", "unknown")
+        if request_start is not None and counters is not None and report["attempts"] > len(rows):
+            # Relay reads, including possible TLS/WS control traffic. These do
+            # not prove upstream delivery or identify HTTP response bytes.
+            report["unanswered_request"] = dict(
+                number=report["attempts"],
+                elapsed_ms=round((clock() - request_start) * 1000, 1),
+                from_client=trace.get("sent", 0) - counters[0],
+                from_entry=trace.get("received", 0) - counters[1],
+            )
     if rows:
         report["initial_response_ms"] = round(rows[0]["request_at_ms"] + rows[0]["ttfb_ms"], 1)
     report["verified_responses"] = sum(row.get("verified") is True for row in rows)
