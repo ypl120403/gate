@@ -1501,13 +1501,23 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
     def permitted(node):
         return not runtime_quarantined(node.get("host"), node.get("port"), cfg) and (
             not cfg.require_route_evidence or gate_route_quality.choose(cfg, node, now) is not None)
+
+    def ranking(node):
+        if not cfg.require_route_evidence:
+            return publish_sort_key(node)
+        # Use one ordering at every cap. A route eliminated during host
+        # deduplication or country selection cannot win the global comparison.
+        route = gate_route_quality.choose(cfg, node, now)
+        return (node.get("residential") != "residential", -stability_score(node),
+                route.selection_cost, str(node.get("host")), node.get("port"))
+
     for code, group in ordered:
         for node in group["nodes"]:
             if not permitted(node):
                 continue
             host_key = str(node.get("host") or "").lower()
             previous = best_by_host.get(host_key)
-            if previous is None or (publish_sort_key(node), code) < (publish_sort_key(previous[1]), previous[0]):
+            if previous is None or (ranking(node), code) < (ranking(previous[1]), previous[0]):
                 best_by_host[host_key] = (code, node)
     # The same measured egress may be advertised by several SSTP hostnames.
     # Prefer stable routes before comparing client latency, never merge unknowns.
@@ -1516,7 +1526,7 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
         for host_key, (code, node) in best_by_host.items():
             route = gate_route_quality.choose(cfg, node, now)
             if route.expected_exit:
-                rank = (-stability_score(node), route.selection_cost, host_key)
+                rank = (ranking(node), host_key)
                 key = route.expected_exit
                 if key not in best_by_exit or rank < best_by_exit[key]:
                     best_by_exit[key] = rank
@@ -1526,9 +1536,7 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
                 del best_by_host[host_key]
     for code, group in ordered:
         counters: Counter[str] = Counter()
-        for node in sorted(group["nodes"], key=publish_sort_key):
-            if not permitted(node):
-                continue
+        for node in sorted(filter(permitted, group["nodes"]), key=ranking):
             kind = node.get("residential")
             if kind not in limits:
                 kind = "unknown"
@@ -1549,14 +1557,7 @@ def select_for_publish(data: dict[str, Any], cfg: Config) -> list[tuple[str, dic
     if cfg.require_route_evidence:
         cap = min(cap or cfg.route_publish_limit, cfg.route_publish_limit)
     if cap > 0 and len(selected) > cap:
-        def ranking(i):
-            node = selected[i][1]
-            if cfg.require_route_evidence:
-                route = gate_route_quality.choose(cfg, node, now)
-                return (node.get("residential") != "residential", -stability_score(node),
-                        route.selection_cost, str(node.get("host")), node.get("port"))
-            return publish_sort_key(node)
-        best = sorted(range(len(selected)), key=ranking)[:cap]
+        best = sorted(range(len(selected)), key=lambda i: ranking(selected[i][1]))[:cap]
         keep = set(best)
         selected = [item for i, item in enumerate(selected) if i in keep]
     return selected

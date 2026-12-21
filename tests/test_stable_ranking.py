@@ -45,3 +45,28 @@ def test_stability_and_noise():
     assert rank([1080] * 3, [1000] * 3)[0].entry == ENTRY
     assert rank([1400] * 3, [100] * 3, failed=True)[0].entry == ENTRY
     assert not rank([1400] * 3, [100] * 3, drift=True, keep=False)
+
+
+def test_strict_host_and_country_caps_use_client_cost_before_worker_ping(monkeypatch):
+    from dataclasses import replace
+    from tests.helpers import make_config
+    from tests.test_route_quality import data, HOST
+    import vpngate as v
+    monkeypatch.setattr(v.time, "time", lambda: NOW)
+    for same_host in (True, False):
+        d = data()
+        fast_host = HOST if same_host else "alternate.example.net"
+        for node in d["countries"]["JP"]["nodes"]:
+            if node["port"] == 995:
+                node["host"] = fast_host
+        routes = (quality.Route(ENTRY, HOST, 443, NOW-5, 2200, NOW+500, "1.1.1.1"),
+                  quality.Route(ENTRY, fast_host, 995, NOW-5, 350, NOW+500, "8.8.8.8"))
+        cfg = make_config(require_route_evidence=True, qualified_routes=routes,
+                          max_unknown_per_country=1, max_publish_total=30)
+        chosen = v.select_for_publish(d, cfg)
+        assert [(n["host"], n["port"]) for _, n in chosen] == [(fast_host, 995)]
+        # Expiry still vetoes the fast route at all selection stages.
+        expired = (routes[0], replace(routes[1], valid_until=NOW - 1))
+        cfg = make_config(require_route_evidence=True, qualified_routes=expired,
+                          max_unknown_per_country=1, max_publish_total=30)
+        assert [n["port"] for _, n in v.select_for_publish(d, cfg)] == [443]
