@@ -77,7 +77,13 @@ def run(status,env=os.environ):
     ledger,stamp2=prod.read_json(pub,'/contents/budget.json?ref='+tip)
     from gate_budget import validate
     validate(ledger)
-    status['available_conservative_budget']=budget_headroom(ledger,stamp2)
+    from gate_health import snapshot
+    health=snapshot(ledger,stamp2)
+    status['available_conservative_budget']=min(budget_headroom(ledger,stamp2),health['pilot_request_headroom'])
+    status['budget_blockers']=health['pilot_blockers']
+    status['next_measurement_expiry']=health['next_measurement_expiry']
+    if status['available_conservative_budget']<CHARGE:
+        status['phase']='budget_protected';return 2
     cfg=vpngate.Config.load()
     if urlsplit(cfg.worker_base).scheme!='https':
         raise ValueError('HTTPS detector required')
@@ -87,8 +93,6 @@ def run(status,env=os.environ):
     native=settings(env)
     status['native_credential_available']=native is not None
     status['monitoring']='not_verified'
-    if status['available_conservative_budget']<CHARGE:
-        status['phase']='budget_protected';return 2
     if not nodes:
         status['phase']='no_candidates';return 2
     # Without a native client credential, do not consume the budget on a

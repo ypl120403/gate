@@ -1,6 +1,7 @@
 """Read-only diagnostics. No admission, repository writes or network probes."""
 
-from gate_budget import CAP, CLOUD_MARGIN, MEASUREMENT_BYTES_CAP, SAMPLE_BODY_CAP, WINDOW, has_live_reservation
+from gate_budget import (CAP, CLOUD_MARGIN, MEASUREMENT_BYTES_CAP, PILOT_BODY,
+                         SAMPLE_BODY_CAP, WINDOW, has_live_reservation)
 
 
 def snapshot(ledger, stamp):
@@ -26,6 +27,18 @@ def snapshot(ledger, stamp):
         alerts.append("active_run")
     if total == CAP:
         alerts.append("capacity_held")
+    # Headroom for the paired pilot's existing 100-request subquota is
+    # distinct from generic detection headroom. This never grants a lease.
+    pilot_alerts = list(alerts)
+    remaining = max(0, 100 - counts["measurement"] - counts["legacy"])
+    byte_room = max(0, MEASUREMENT_BYTES_CAP - bound)
+    if not remaining:
+        pilot_alerts.append("measurement_quota")
+    if byte_room < PILOT_BODY:
+        pilot_alerts.append("measurement_byte_quota")
+    policy = ledger.get("split_policy")
+    if policy and stamp - policy["at"] < WINDOW + CLOUD_MARGIN:
+        pilot_alerts.append("policy_conflict")
     return dict(
         observed_at=stamp,
         cooldown_until=ledger["cooldown"],
@@ -36,7 +49,13 @@ def snapshot(ledger, stamp):
         daily_headroom=CAP - total,
         hourly_headroom=max(0,40-recent),
         budget_headroom=0 if alerts else min(CAP-total,40-recent),
-        measurement_bytes_headroom=max(0, MEASUREMENT_BYTES_CAP - bound),
+        measurement_bytes_headroom=byte_room,
+        measurement_quota_remaining=remaining,
+        pilot_request_headroom=0 if pilot_alerts else min(CAP-total, 40-recent, remaining, byte_room//PILOT_BODY),
+        pilot_blockers=pilot_alerts,
+        next_measurement_expiry=min(
+            (e["at"] + WINDOW + CLOUD_MARGIN for e in rows if e.get("purpose") != "detection"
+             and (e["count"] or e.get("measurement_bytes"))), default=None),
         blockers=alerts,
         cloudflare_requests=None,
         cpu_exceeded=None,
