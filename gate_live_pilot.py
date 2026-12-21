@@ -106,12 +106,21 @@ def add_core_dial(config, local, ip, dest):
         dict(inbound="egress", action="reject")])
 
 
-def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None,engine="xray",core_egress=False):
+def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None,engine="xray",core_egress=False,
+              download_budget=None):
     conf=copy.deepcopy(outbound)
     conf['streamSettings']['wsSettings']['headers'].update({'X-Gate-Run':nonce,'X-Gate-Sample':str(index)})
     clean={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','LC_ALL','TMPDIR','SYSTEMROOT')}
     if engine not in ("xray", "sing-box") or (engine == "sing-box" and workload is None):
         raise ValueError("unsupported client mode")
+    if workload == "download" or download_budget is not None:
+        if (workload != "download" or download_budget is None or engine != "sing-box"
+                or url != "https://cachefly.cachefly.net/50mb.test"):
+            raise ValueError("isolated download needs the exact approved target and its own lease")
+    if workload == "exit":
+        from gate_consistency import TARGETS
+        if engine != "sing-box" or url not in (*TARGETS.values(), "https://myip.ipip.net/"):
+            raise ValueError("unsupported exit measurement")
     stats = {}
     local = None
     if core_egress:
@@ -145,7 +154,18 @@ def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None,engin
                     break
                 except OSError:time.sleep(.2)
             else:raise ValueError('client startup timeout')
-            if workload is not None:
+            if workload == "download":
+                # The relay stays closed until the shared authority reserves
+                # two request units and a full MiB. No separate pilot permit.
+                result = measure.measure(
+                    download_budget, url, count=1, mode="download", proxy_port=port, isolated_client=True,
+                    worker_requests_per_sample=2, measurement_limit=100, arm_download=arm,
+                    client_label="sing-box", site_label="operator",
+                )
+                time.sleep(0.5)
+                result["transport"] = dict(stats)
+                return result
+            if workload is not None and workload != "exit":
                 from gate_lifetime import observe
                 result = observe(port,workload,arm,trace=stats)
                 # Allow the isolated core to finish or attempt an immediate
@@ -175,7 +195,11 @@ def probe_one(core,outbound,nonce,index,url,*,interface=None,workload=None,engin
                 return send(*args, **kwargs)
 
             with patch.dict(os.environ,clean,clear=True), patch.object(measure, '_curl_sample', authorized_send):
-                return measure.sample(url,'ip',port)
+                result = measure.sample(url,'ip',port)
+            if workload == "exit":
+                time.sleep(0.5)
+                result["transport"] = dict(stats)
+            return result
         finally:
             if proc.poll() is None:
                 proc.terminate()

@@ -35,6 +35,48 @@ def test_summary_mismatch_and_sample_limit():
     assert metric('127.0.0.1')['ok'] is False
 
 
+@pytest.mark.parametrize("granted,status,size", [
+    (False,206,1048576), (True,206,1048576), (True,200,1048576), (True,206,1024)])
+def test_single_transfer_never_arms_before_a_full_request_and_byte_grant(monkeypatch, granted, status, size):
+    import gate_measure as m
+    events=[]
+    class Fixture:
+        limit=1000
+        expiry_margin=60
+        def reserve(self,count,**kw):
+            assert count==kw["minimum"]==2 and kw["measurement_bytes"]==1048576
+            assert kw["pace_seconds"]==3600 and kw["measurement_limit"]==100
+            events.append("reserve")
+            return ("fixture",2,"reserved") if granted else (None,0,"measurement_quota")
+        def finish(self,key,n,cooldown):
+            assert key=="fixture" and n==2
+            events.append("finish")
+            return n
+    def local(*args):
+        events.append("body")
+        return {"ok":True,"status":status,"bytes":size,"download_mbps":32,
+                "timing_ms":{"time_starttransfer":100}}
+    monkeypatch.setattr(m,"_verify_authority",lambda _:events.append("authority"))
+    monkeypatch.setattr(m,"check_curl",lambda:None)
+    monkeypatch.setattr(m,"_curl_sample",local)
+    r=measure(Fixture(),"https://fixture.invalid/transfer",count=1,mode="download",proxy_port=1234,
+              isolated_client=True,worker_requests_per_sample=2,arm_download=lambda:events.append("arm"))
+    assert events==(["authority","reserve","arm","body","finish"] if granted else ["authority","reserve"])
+    if granted:
+        assert r["samples"][0]["ok"] == (status==206 and size==1048576)
+        assert r["accounting"]["request_charge"]==2
+    else:
+        assert not r["samples"]
+
+
+def test_download_does_not_accept_a_local_authority(tmp_path):
+    from gate_budget import BudgetError
+    with pytest.raises(BudgetError):
+        measure(Budget(LocalStore(tmp_path/'local.db')),"https://fixture.invalid/transfer",
+                count=1,mode="download",proxy_port=1234,isolated_client=True,
+                worker_requests_per_sample=2,arm_download=lambda:pytest.fail("unreserved transfer"))
+
+
 def test_budget_and_failure(tmp_path):
     b=Budget(LocalStore(tmp_path/'ledger'),limit=5)
     r=measure(b,'https://fixture.invalid',3,probe=lambda *_:metric())

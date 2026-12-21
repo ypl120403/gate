@@ -295,6 +295,7 @@ def measure(
     worker_requests_per_sample=None,
     client_label=None,
     site_label=None,
+    arm_download=None,
 ):
     url = endpoint(url)
     if type(count) is not int or not 1 <= count <= MAX_SAMPLES or mode not in ("ip", "download"):
@@ -319,6 +320,12 @@ def measure(
     if synthetic and (not host.endswith(".invalid") or proxy_port is not None):
         raise BudgetError("fixture probes require an .invalid host and no proxy")
     live = not synthetic and not loopback
+    if arm_download is not None and (
+        not callable(arm_download) or not live or mode != "download" or count != 1
+        or proxy_port is None or isolated_client is not True or ca_file is not None
+        or worker_requests_per_sample != 2 or shared_pace_minutes is not None
+    ):
+        raise BudgetError("one isolated, verified, two-charge transfer required")
     factor = 1
     if live:
         if proxy_port is not None:
@@ -341,6 +348,8 @@ def measure(
     if not synthetic:
         probe = _curl_sample
     pacing = {} if shared_pace_minutes is None else {"pace_seconds": shared_pace_minutes * 60, "split_pace": True}
+    if arm_download is not None:
+        pacing = {"pace_seconds": 3600}
     reserved_bytes = count * (MAX_DOWNLOAD if mode == "download" else MAX_BODY)
     wall_start, start = time.time(), time.monotonic()
     key, n, reason = budget.reserve(
@@ -361,7 +370,14 @@ def measure(
             MAX_SECONDS + 3
         ):
             break
+        if arm_download is not None:
+            if n != 2 or reserved_bytes != MAX_DOWNLOAD:
+                raise BudgetError("incomplete transfer reservation")
+            arm_download()
         row = probe(url, mode, proxy_port, ca_file)
+        if (arm_download is not None and row.get("ok") is True
+                and (row.get("status") != 206 or row.get("bytes") != MAX_DOWNLOAD)):
+            row = {"ok":False,"error":"unexpected_download_range","status":row.get("status")}
         rows.append(row)
         if row.get("status") in (429, 502, 503, 504) or len(rows) >= 3 and all(not r["ok"] for r in rows[-3:]):
             break

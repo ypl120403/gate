@@ -13,3 +13,17 @@ def test_missing_token_refuses_before_any_network(monkeypatch):
 def test_wrong_branch_refuses_before_any_network():
     with pytest.raises(ValueError):
         p.run({},env={'GITHUB_ACTIONS':'true','GITHUB_REPOSITORY':p.REPO,'GITHUB_REF':'refs/heads/main'})
+
+
+@pytest.mark.parametrize("mode,url,budget", [
+    ("download", "https://cachefly.cachefly.net/50mb.test", None),
+    ("download", "https://not-approved.invalid/", object()),
+    ("exit", "https://not-approved.invalid/", None),
+    ("browse", "https://cachefly.cachefly.net/50mb.test", object()),
+])
+def test_unsupported_direct_transfers_do_not_start_a_relay(monkeypatch, mode, url, budget):
+    from tests.test_single_dial import config
+    monkeypatch.setattr(p,"single_dial",lambda *a,**kw:pytest.fail("unapproved relay"))
+    with pytest.raises(ValueError):
+        p.probe_one(None, config(), "fixture", 1, url, engine="sing-box",
+                    workload=mode, download_budget=budget)
